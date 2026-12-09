@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>MarTech Flight Recorder</title>
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-block">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </div>
+          <div>
+            <div class="brand-row">
+              <h1>MarTech Flight Recorder</h1>
+              <span class="version-badge">MVP 0.2</span>
+            </div>
+            <p id="pageContext" class="page-context">対象ページを確認しています…</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="control-actions">
+            <div class="recording-status">
+              <span id="recordingDot" class="recording-dot"></span>
+              <span id="recordingLabel">記録中</span>
+            </div>
+            <button
+              id="toggleMaskButton"
+              class="button button-ghost privacy-toggle"
+              type="button"
+              aria-pressed="false"
+              title="電話番号・メール・ユーザーID・クリックIDなどの表示を切り替えます"
+            >
+              個人値：表示
+            </button>
+            <button
+              id="toggleSecretsButton"
+              class="button button-ghost privacy-toggle active"
+              type="button"
+              aria-pressed="true"
+              title="APIキー・token・Authorization・passwordなどの表示を切り替えます"
+            >
+              Secret：マスク
+            </button>
+            <button id="toggleRecordingButton" class="button button-secondary" type="button">
+              一時停止
+            </button>
+            <button id="togglePreserveLogButton" class="button button-ghost preserve-log-toggle" type="button"
+              aria-pressed="false" title="OFF: 再読み込み・ページ移動で記録をクリアします。ON: 記録を残して追加します。">
+              ログ保持：OFF
+            </button>
+            <button id="reloadButton" class="button button-primary" type="button">
+              再読込して記録
+            </button>
+            <button id="clearButton" class="button button-clear" type="button">
+              クリア
+            </button>
+          </div>
+          <div class="file-actions">
+            <div class="import-actions">
+              <button id="importAssuranceButton" class="button button-assurance" type="button">
+                Assurance JSON
+              </button>
+              <button id="importSgtmButton" class="button button-sgtm" type="button">
+                sGTM Preview JSON
+              </button>
+              <input
+                id="assuranceFileInput"
+                type="file"
+                accept="application/json,.json"
+                multiple
+                hidden
+              >
+              <input
+                id="sgtmFileInput"
+                type="file"
+                accept="application/json,.json"
+                multiple
+                hidden
+              >
+            </div>
+            <div class="export-actions">
+              <button id="exportHtmlButton" class="button button-secondary" type="button">
+                HTMLレポート
+              </button>
+              <button id="exportJsonButton" class="button button-secondary" type="button">
+                JSON保存
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="pageCaptureStatus" class="page-capture-status" role="status" aria-live="polite">ページ内入力：接続確認中</div>
+
+      <div id="sgtmImportStatus" class="import-progress hidden" role="status" aria-live="polite">
+        <span id="sgtmImportStatusText"></span>
+        <button id="cancelSgtmImportButton" type="button" class="button button-ghost button-compact">読み込みを中止</button>
+      </div>
+
+      <section class="summary-grid" aria-label="セッション概要">
+        <article class="summary-card summary-card-primary">
+          <span class="summary-label">解析項目</span>
+          <strong id="eventCount">0</strong>
+          <span id="eventBreakdown" class="summary-foot">ページ内 0 · HTTP判別 0 · HTTP Requests 0</span>
+        </article>
+        <article class="summary-card">
+          <span class="summary-label">検出事項・要対応</span>
+          <strong id="errorCount" class="count-error">0</strong>
+          <span class="summary-foot">HTTP statusとは別</span>
+        </article>
+        <article class="summary-card">
+          <span class="summary-label">検出事項・確認推奨</span>
+          <strong id="warningCount" class="count-warning">0</strong>
+          <span class="summary-foot">HTTP statusとは別</span>
+        </article>
+        <article class="summary-card summary-card-wide">
+          <span class="summary-label">検出プラットフォーム</span>
+          <div id="platformSummary" class="platform-summary">
+            <span class="muted">まだ検出されていません</span>
+          </div>
+        </article>
+      </section>
+
+      <nav class="tabbar" aria-label="表示切り替え">
+        <button class="tab-button active" data-tab="timeline" type="button">
+          解析タイムライン
+          <span id="timelineTabCount" class="tab-count">0</span>
+        </button>
+        <button class="tab-button" data-tab="requests" type="button">
+          Requests
+          <span id="requestTabCount" class="tab-count">0</span>
+        </button>
+        <button class="tab-button" data-tab="webGtm" type="button" title="任意：Web GTMプレビューに記録されたコンテナ・イベント・タグ">
+          Web GTM
+        </button>
+        <button class="tab-button" data-tab="traces" type="button">
+          Downstream
+          <span id="traceTabCount" class="tab-count">0</span>
+        </button>
+        <button class="tab-button" data-tab="warnings" type="button">
+          Findings
+          <span id="warningTabCount" class="tab-count">0</span>
+        </button>
+        <button class="tab-button" data-tab="knowledge" type="button">Knowledge</button>
+        <button class="tab-button" data-tab="rules" type="button">Rules</button>
+        <button class="tab-button" data-tab="about" type="button">About</button>
+      </nav>
+
+      <main class="main-content">
+        <section id="timelineTab" class="tab-panel active">
+          <div class="activity-explainer">
+            <div>
+              <strong>解析タイムライン</strong>
+              <p>ライブで観測した入力とHTTPは観測時刻順です。既存Queueから復元した入力は、推定位置に表示するか、下にまとめるかを選べます。取得時刻は実行時刻ではありません。</p>
+              <details>
+                <summary>「入力観測」「推定」「時刻不明」の違い</summary>
+                <p>入力観測：Queue/APIに入力した瞬間を観測。以下はすべて、入力の瞬間は見ずに、既存Queueを後から読んだ行です。</p>
+                <ul>
+                  <li>推定 ＋ 時刻：その項目に残った時刻（gtm.start）を目安に配置。</li>
+                  <li>Queue順：gtm.js（基準時刻）の前など。後から読んだQueue内の並び順が根拠で、この入力の実行時刻は不明。</li>
+                  <li>推定：送信名（HTTP観測時刻）の前。媒体の条件に合う通信候補が1件あり、命令をその前に仮置き。</li>
+                  <li>時刻不明 ≤ 取得時刻：Queueを読んだ時点ですでに入っていた。それ以上の手がかりはない。</li>
+                </ul>
+              </details>
+            </div>
+            <div class="activity-source-legend">
+              <span><code>ページ内入力</code> dataLayer・yjDataLayer・fbq・ttq等のQueue/API入力。HTTP送信や成功の証明ではありません。</span>
+              <span><code>HTTPから判別</code> URL・Query・Bodyから判定したイベント送信、設定JS取得、ライブラリ読込等です。</span>
+            </div>
+          </div>
+          <div class="filterbar">
+            <label class="search-field">
+              <span class="visually-hidden">解析項目検索</span>
+              <input id="searchInput" type="search" placeholder="項目名、媒体、バッジ、送信先、URLで検索" title="入力の詳細にある呼び出し経路もコンテナIDで検索できます。">
+            </label>
+            <label>
+              <span class="visually-hidden">プラットフォーム</span>
+              <select id="platformFilter">
+                <option value="all">すべての媒体</option>
+              </select>
+            </label>
+            <label>
+              <span class="visually-hidden">観測元</span>
+              <select id="stageFilter">
+                <option value="all">ページ内入力 + HTTP判別</option>
+                <option value="page">ページ内入力（Queue/API）</option>
+                <option value="network">HTTPから判別</option>
+              </select>
+            </label>
+            <label class="checkbox-field">
+              <input id="issuesOnlyFilter" type="checkbox">
+              <span>問題ありのみ</span>
+            </label>
+            <label class="timeline-order-control">
+              <span class="visually-hidden">復元した入力の並び順</span>
+              <select id="timelineOrderMode" title="既存Queueから復元した入力の並び順">
+                <option value="estimated">復元分：推定位置で表示</option>
+                <option value="separate">復元分：下にまとめる</option>
+              </select>
+            </label>
+            <span id="detectionRuleFilterStatus" class="rule-filter-status hidden">
+              <span id="detectionRuleFilterLabel"></span>
+              <button id="clearDetectionRuleFilter" type="button" aria-label="判定ルールによる絞り込みを解除">×</button>
+            </span>
+          </div>
+
+          <div class="workspace">
+            <section class="event-pane" aria-label="解析タイムライン">
+              <div id="eventList" class="event-list"></div>
+              <div id="emptyTimeline" class="empty-state">
+                <div class="empty-icon">◎</div>
+                <h2>まだ解析項目はありません</h2>
+                <p>DevToolsを開いた状態で「再読込して記録」を押し、対象ページを操作してください。</p>
+              </div>
+            </section>
+
+            <aside class="detail-pane" aria-label="解析項目の詳細">
+              <div id="detailEmpty" class="detail-empty">
+                <span class="detail-empty-mark">⌁</span>
+                <p>項目を選択すると<br>Payloadと判定結果を表示します</p>
+              </div>
+              <div id="eventDetail" class="event-detail hidden"></div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="requestsTab" class="tab-panel">
+          <div class="section-heading">
+            <div>
+              <h2>HTTP Requests</h2>
+              <p>対応媒体のHTTP通信を1本ずつ表示します。複数イベントをまとめた通信も、Query・Body全体とResponseをここで確認できます。個々のイベントの値・判定結果は解析タイムラインで確認できます。</p>
+            </div>
+          </div>
+          <div class="filterbar">
+            <label class="search-field">
+              <span class="visually-hidden">HTTPリクエスト検索</span>
+              <input id="requestSearchInput" type="search" placeholder="媒体、バッジ、イベント名、Host、Path、送信先IDで検索">
+            </label>
+          </div>
+
+          <div class="workspace request-workspace">
+            <section class="event-pane" aria-label="HTTPリクエスト一覧">
+              <div id="requestList" class="request-list"></div>
+              <div id="emptyRequests" class="empty-state">
+                <div class="empty-icon">⇄</div>
+                <h2>対応媒体のHTTP通信はまだありません</h2>
+                <p>「再読込して記録」を押すと、認識した通信を物理リクエスト単位で表示します。</p>
+              </div>
+            </section>
+
+            <aside class="detail-pane" aria-label="HTTPリクエスト詳細">
+              <div id="requestDetailEmpty" class="detail-empty">
+                <span class="detail-empty-mark">⇄</span>
+                <p>リクエストを選択すると<br>Request・Response・判別結果を表示します</p>
+              </div>
+              <div id="requestDetail" class="request-detail hidden"></div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="webGtmTab" class="tab-panel" aria-label="Web GTMプレビュー">
+          <div class="section-heading">
+            <div>
+              <h2>Web GTM — イベント別の発火タグ</h2>
+              <p>通常の記録にJSONは不要です。Webコンテナの発火記録を詳しく確認したいときだけ、Tag AssistantのWebプレビューを書き出して読み込んでください。</p>
+            </div>
+            <div class="trace-import-actions">
+              <button id="webGtmImportButton" class="button button-secondary" type="button">Web GTM Preview JSONを読み込む</button>
+              <input id="webGtmFileInput" type="file" accept="application/json,.json" hidden>
+              <button id="webGtmRemoveButton" class="button button-ghost hidden" type="button">プレビューをクリア</button>
+            </div>
+          </div>
+          <div class="external-trace-note">
+            <strong>Webプレビューの記録</strong>
+            <span>コンテナ → イベント → タグの実行結果を表示します。ページ内命令や個々のHTTPと同名・同時刻でも、自動で紐付けません。サーバーコンテナの記録はDownstreamで確認できます。</span>
+          </div>
+          <div class="web-gtm-status">
+            <span id="webGtmStatus" role="status" aria-live="polite">Webプレビューは未読込です。</span>
+            <button id="webGtmCancelButton" class="button button-ghost button-compact hidden" type="button">読み込みを中止</button>
+          </div>
+          <div id="webGtmContent" class="hidden">
+            <p id="webGtmSummary" class="web-gtm-summary"></p>
+            <div class="filterbar">
+              <label><span class="visually-hidden">Web GTMコンテナ</span><select id="webGtmContainer"></select></label>
+              <label class="search-field"><span class="visually-hidden">イベント名・タグ名で検索</span><input id="webGtmSearch" type="search" placeholder="イベント名・タグ名で検索"></label>
+            </div>
+            <div class="workspace web-gtm-workspace">
+              <section class="event-pane" aria-label="コンテナ内のプレビューイベント">
+                <div class="web-gtm-pager">
+                  <span id="webGtmRange"></span>
+                  <button id="webGtmPrevious" class="button button-ghost button-compact" type="button">前へ</button>
+                  <button id="webGtmNext" class="button button-ghost button-compact" type="button">次へ</button>
+                </div>
+                <div id="webGtmEvents"></div>
+              </section>
+              <aside id="webGtmDetail" class="detail-pane event-detail" aria-label="選択したイベントと発火タグ"></aside>
+            </div>
+          </div>
+        </section>
+
+        <section id="tracesTab" class="tab-panel">
+          <div class="section-heading trace-heading">
+            <div>
+              <h2>Downstream — Edge／sGTM以降</h2>
+              <p>Adobe AssuranceとsGTM PreviewのJSONから、ブラウザの次に行われた処理と各媒体へのoutboundを表示します。</p>
+            </div>
+            <div class="trace-import-actions">
+              <button id="traceImportButton" class="button button-assurance" type="button">
+                Assurance JSONを読み込む
+              </button>
+              <button id="traceSgtmImportButton" class="button button-sgtm" type="button">
+                sGTM Preview JSONを読み込む
+              </button>
+            </div>
+          </div>
+          <div class="external-trace-note">
+            <strong>外部トレース観測</strong>
+            <span>AssuranceはAEP Dataset／AA／Targetの論理観測、sGTM PreviewはClient／Event Data／Tag／outbound HTTPのデバッグ観測です。媒体側の管理画面登録や広告帰属までは断定しません。</span>
+          </div>
+          <div id="traceSourceList" class="trace-source-list"></div>
+          <div class="filterbar">
+            <label class="search-field">
+              <span class="visually-hidden">Downstream trace検索</span>
+              <input id="traceSearchInput" type="search" placeholder="ファイル名、request key、媒体、event、AA、Targetで検索">
+            </label>
+          </div>
+
+          <div class="workspace trace-workspace">
+            <section class="event-pane" aria-label="Downstream trace一覧">
+              <div id="traceList" class="trace-list"></div>
+              <div id="emptyTraces" class="empty-state">
+                <div class="empty-icon">⇢</div>
+                <h2>Downstream traceはまだありません</h2>
+                <p>Assurance JSONまたはsGTM PreviewのTag Assistant JSONを読み込んでください。</p>
+              </div>
+            </section>
+
+            <aside class="detail-pane" aria-label="Downstream trace詳細">
+              <div id="traceDetailEmpty" class="detail-empty">
+                <span class="detail-empty-mark">⇢</span>
+                <p>取引を選択すると<br>Edge／sGTM以降の処理とoutboundを表示します</p>
+              </div>
+              <div id="traceDetail" class="trace-detail hidden"></div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="warningsTab" class="tab-panel">
+          <div class="section-heading">
+            <div>
+              <h2>Findings</h2>
+              <p>エラー、警告、確認事項を重要度順に表示します。</p>
+            </div>
+          </div>
+          <div id="warningList" class="warning-list"></div>
+          <div id="emptyWarnings" class="empty-state compact">
+            <div class="empty-icon success">✓</div>
+            <h2>現在、検出事項はありません</h2>
+            <p>通信が増えるとルールに基づいて自動判定します。</p>
+          </div>
+        </section>
+
+        <section id="knowledgeTab" class="tab-panel">
+          <div class="section-heading">
+            <div>
+              <h2>判別ナレッジ</h2>
+              <p>ページ内入力やHTTP通信を何として判定するか、解析タイムライン上の表示・判定条件・値の取得元を確認できます。</p>
+            </div>
+          </div>
+          <div class="filterbar knowledge-filterbar">
+            <label class="search-field">
+              <span class="visually-hidden">判別ナレッジ検索</span>
+              <input id="knowledgeSearchInput" type="search" placeholder="判定名、Host、Path、用途で検索">
+            </label>
+            <label>
+              <span class="visually-hidden">媒体グループ</span>
+              <select id="knowledgeGroupFilter">
+                <option value="all">すべての媒体</option>
+              </select>
+            </label>
+            <label>
+              <span class="visually-hidden">通信の役割</span>
+              <select id="knowledgeRoleFilter">
+                <option value="all">すべての種別</option>
+              </select>
+            </label>
+          </div>
+          <div id="knowledgeList" class="knowledge-groups"></div>
+          <div id="emptyKnowledge" class="empty-state compact hidden">
+            <div class="empty-icon">⌕</div>
+            <h2>一致する判定ロジックがありません</h2>
+            <p>検索語またはフィルタを変更してください。</p>
+          </div>
+        </section>
+
+        <section id="rulesTab" class="tab-panel">
+          <div class="section-heading rules-heading">
+            <div>
+              <h2>Team rules</h2>
+              <p>案件ごとの必須送信先や検査ルールをJSONで管理します。設定はこのChrome内だけに保存されます。</p>
+            </div>
+            <div class="rules-actions">
+              <button id="resetRulesButton" class="button button-ghost" type="button">
+                初期値へ戻す
+              </button>
+              <button id="saveRulesButton" class="button button-primary" type="button">
+                保存して再検査
+              </button>
+            </div>
+          </div>
+          <div class="rules-layout">
+            <div>
+              <label for="rulesEditor" class="editor-label">Rules JSON</label>
+              <textarea id="rulesEditor" class="code-editor" spellcheck="false"></textarea>
+              <p id="rulesStatus" class="rules-status">JSONを編集して保存してください。</p>
+            </div>
+            <aside class="rules-help">
+              <h3>主な設定</h3>
+              <dl>
+                <dt>requiredFields</dt>
+                <dd>purchaseなどで必須にする共通フィールド</dd>
+                <dt>destinations</dt>
+                <dd>イベントごとの必須送信先</dd>
+                <dt>duplicateWindowMs</dt>
+                <dd>重複候補として扱う時間幅</dd>
+                <dt>configurationDuplicateWindowMs</dt>
+                <dd>同一設定入力の反復候補として扱う時間幅</dd>
+              </dl>
+              <p>利用できる媒体キー：</p>
+              <code>ga4</code>
+              <code>universal_analytics</code>
+              <code>google_ads</code>
+              <code>floodlight</code>
+              <code>meta</code>
+              <code>tiktok</code>
+              <code>yahoo_ads</code>
+              <code>yahoo_search</code>
+              <code>yahoo_display_legacy</code>
+              <code>yahoo_legacy_tag</code>
+              <code>yahoo_behavior</code>
+              <code>line</code>
+              <code>line_legacy</code>
+              <code>line_yahoo_tag</code>
+              <code>adobe_analytics</code>
+              <code>adobe_analytics_appmeasurement</code>
+              <code>adobe_web_sdk</code>
+              <code>adobe_target_atjs_1</code>
+              <code>adobe_target_atjs_2</code>
+              <code>karte</code>
+            </aside>
+          </div>
+        </section>
+
+        <section id="aboutTab" class="tab-panel">
+          <div class="about-grid">
+            <article class="about-card">
+              <span class="about-number">01</span>
+              <h2>観測する</h2>
+              <p>dataLayerなどのページ内キューと、実際に完了した計測・広告リクエストを収集します。</p>
+            </article>
+            <article class="about-card">
+              <span class="about-number">02</span>
+              <h2>揃えて見る</h2>
+              <p>媒体ごとのPayloadを、イベント名・金額・通貨・注文IDなどの共通項目へ整理します。</p>
+            </article>
+            <article class="about-card">
+              <span class="about-number">03</span>
+              <h2>検査する</h2>
+              <p>重複、媒体間の不一致、Consent状態、個人情報・秘密情報の候補をローカルで検査します。</p>
+            </article>
+            <article class="about-card">
+              <span class="about-number">04</span>
+              <h2>共有する</h2>
+              <p>表示モードを反映したHTML／JSONレポートを作れます。共有前は上部の個人値とSecretの両方をマスクへ切り替えてください。</p>
+            </article>
+          </div>
+          <div class="scope-note">
+            <h2>判定範囲について</h2>
+            <p>本ツールが確認するのは、ページ内入力、ブラウザからの送信、HTTP応答、Payloadです。媒体管理画面での登録や広告帰属までは、ブラウザだけでは断定しません。</p>
+            <p><strong>ページ内入力</strong>はdataLayer、yjDataLayer、fbq、ttq等のQueue/APIへ渡された値や命令です。投入されたことは分かりますが、媒体SDKが処理したことやHTTP送信の成功までは保証しません。<strong>HTTPから判別</strong>は実際の通信をURL・Query・Bodyから意味付けした項目です。内部のpage snapshotは既存キューを復元するためだけに使い、解析項目には含めません。</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="panel.js"></script>
+  </body>
+</html>

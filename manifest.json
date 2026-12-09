@@ -1,0 +1,43 @@
+{
+  "manifest_version": 3,
+  "name": "MarTech Flight Recorder",
+  "version": "0.2.0",
+  "description": "GTM、Adobe、KARTE、主要広告媒体のイベントと通信を横断して確認する計測QAツールです。",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "storage",
+    "tabs"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "devtools_page": "devtools.html",
+  "action": {
+    "default_title": "MarTech Flight Recorder — DevToolsを開いて使用"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "page-hook.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content-bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

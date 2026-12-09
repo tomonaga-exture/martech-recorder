@@ -1,0 +1,14 @@
+# git archive produces the unpacked Chrome package, not a copy of the working folder.
+* export-ignore
+manifest.json -export-ignore
+background.js -export-ignore
+content-bridge.js -export-ignore
+page-hook.js -export-ignore
+devtools.html -export-ignore
+devtools.js -export-ignore
+panel.html -export-ignore
+panel.js -export-ignore
+styles.css -export-ignore
+INSTALL.md -export-ignore
+lib -export-ignore
+lib/*.js -export-ignore
