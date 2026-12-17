@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MarTech Flight Recorder",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "GTM、Adobe、KARTE、主要広告媒体のイベントと通信を横断して確認する計測QAツールです。",
   "minimum_chrome_version": "111",
   "permissions": [

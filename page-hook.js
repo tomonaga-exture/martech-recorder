@@ -1385,7 +1385,7 @@
   let stackBudgetStart = 0, stackBudgetUsed = 0;
   // Keep in sync with the canonical Adobe resource-key validator in the panel.
   const adobeFrameKey = /^https:\/\/assets\.adobedtm\.com(\/(?:[0-9a-f]{12,64}\/){1,4}(?:launch-[a-f0-9]{8,64}(?:-(?:staging|development))?|satelliteLib-[a-f0-9]{16,64}(?:-(?:staging|development))?|RC[a-f0-9]{32}-source)(?:\.min)?\.js):\d+:\d+$/;
-  function liveCallerEvidence() {
+  function liveCallerEvidence(appMeasurementTrap) {
     try {
       if (!stackTools || Object.getOwnPropertyDescriptor(globalThis, "Error")?.value !== stackTools.ctor ||
           "prepareStackTrace" in stackTools.ctor) return;
@@ -1399,17 +1399,28 @@
       if (stackBudgetUsed >= 200) return;
       stackBudgetUsed++;
       const holder = {};
-      stackTools.capture(holder, captureMessage);
+      stackTools.capture(holder, appMeasurementTrap || captureMessage);
       const stack = holder.stack;
       if (typeof stack !== "string" || stack.length > 32_768) return;
       const ids = [], adobeKeys = [];
-      for (const frame of stack.split("\n", 33).slice(1)) {
+      const frames = stack.split("\n", 33).slice(1);
+      let directPageCaller;
+      for (const [index, frame] of frames.entries()) {
         if (/^\s*at async\s/.test(frame)) break;
         // Match the *frame location*, not a URL in a query parameter, source
         // function name, fragment, eval-origin or error message.
-        const loc = /^\s*at (?:[^()]* \((https:\/\/[^()\s]+)\)|(https:\/\/[^()\s]+))$/.exec(frame);
+        const loc = /^\s*at (?:[^()]* \((https?:\/\/[^()\s]+)\)|(https?:\/\/[^()\s]+))$/.exec(frame);
         if (!loc) continue;
         const location = loc[1] || loc[2];
+        // Only the first frame outside the method proxy can identify its
+        // immediate caller. Record a category, never a URL or source text.
+        if (appMeasurementTrap && index === 0 && /:\d+:\d+$/.test(location)) {
+          const caller = new URL(location.replace(/:\d+:\d+$/, ""));
+          const page = new URL(window.location.href);
+          caller.hash = page.hash = "";
+          if (caller.href === page.href) directPageCaller = "document";
+          else if (caller.origin === page.origin) directPageCaller = "same-origin";
+        }
         if (location.startsWith("https://assets.adobedtm.com/")) {
           const key = adobeFrameKey.exec(location)?.[1];
           if (key && adobeKeys.length <= 8 && !adobeKeys.includes(key)) adobeKeys.push(key);
@@ -1424,6 +1435,7 @@
       }
       // Discard an overflowing family, without erasing evidence for the other.
       return {
+        ...(directPageCaller ? { directPageCaller } : {}),
         ...(ids.length && ids.length <= 8 ? { gtmCallerIds: ids } : {}),
         ...(adobeKeys.length && adobeKeys.length <= 8 ? { adobeCallerKeys: adobeKeys } : {})
       };
@@ -2052,6 +2064,235 @@
     tikTokScriptListener = null;
   }
 
+  // Only monitor identified AppMeasurement instances. Never initialize a
+  // tracker, call s_gi ourselves, or install setters on measurement variables.
+  const aaInstances = new Map();
+  const aaObservers = new WeakMap();
+  const aaFactories = new Map();
+  const aaFields = ["pageURL", "referrer"];
+  let aaScriptListener = null;
+
+  function aaOwn(object, key) {
+    if (object == null) return undefined;
+    return Object.getOwnPropertyDescriptor(object, key)?.value;
+  }
+
+  function aaField(object, key) {
+    if (!object || typeof object !== "object") return;
+    const d = Object.getOwnPropertyDescriptor(object, key);
+    if (!d) return key in object ? null : undefined;
+    if (!Object.hasOwn(d, "value")) return null; // don't invoke page getters
+    return !d.value ? undefined : typeof d.value === "string" ? d.value : null;
+  }
+
+  function aaState(instance) {
+    return { pageURL: aaField(instance, "pageURL"), referrer: aaField(instance, "referrer") };
+  }
+
+  function aaPrepared(url) {
+    if (typeof url !== "string" || url.length > 131072) return null;
+    const { protocol, username, password, origin, pathname, searchParams } = new URL(url);
+    // Keep the hit path and split URL checks in sync with appmeasurement-source.js.
+    if (!["https:", "http:"].includes(protocol) || username || password ||
+        !/^\/b\/ss\/[^/]+\/(?:5\.)?(?:1|10)\/JS-[^/]+\/s\d{10,}$/.test(pathname) ||
+        origin.length + pathname.length > CAPTURE_LIMITS.maxStringLength) return null;
+    // The standalone MAIN hook cannot import appMeasurementHitFields. Ignore
+    // context data (c.&...&.c) and other balanced blocks, including nested keys.
+    const blocks = [];
+    const fields = Object.create(null);
+    for (const [key, value] of searchParams) {
+      if (value === "" && key.endsWith(".")) {
+        blocks.push(key.slice(0, -1));
+      } else if (value === "" && key.startsWith(".")) {
+        if (blocks.pop() !== key.slice(1)) return null;
+      } else if (!blocks.length && (key === "g" || key === "-g" || key === "r")) {
+        if (!value.trim() || Object.hasOwn(fields, key)) return null;
+        fields[key] = value;
+      }
+    }
+    if (blocks.length || (fields["-g"] && fields.g?.length !== 255)) return null;
+    const prepared = { matches: {} };
+    if (fields.g) {
+      prepared.pageURL = fields.g + (fields["-g"] || "");
+      if (prepared.pageURL.length > CAPTURE_LIMITS.maxStringLength) return null;
+      prepared.matches.pageURL = prepared.pageURL === location.href;
+    }
+    if (fields.r) {
+      prepared.referrer = fields.r;
+      if (prepared.referrer.length > CAPTURE_LIMITS.maxStringLength) return null;
+      prepared.matches.referrer = prepared.referrer === document.referrer;
+    }
+    return { prepared, hitKey: origin + pathname };
+  }
+
+  function aaObserveBuild(instance) {
+    // Public API has no unsubscribe. Register once, keep no tracker or
+    // callback payload in the listener and go inert outside a monitored call.
+    const register = aaOwn(instance, "registerPreTrackCallback");
+    if (typeof register !== "function" || aaObservers.has(instance)) return;
+    const observer = { current: null };
+    aaObservers.set(instance, observer);
+    Reflect.apply(register, instance, [url => {
+      const current = observer.current;
+      if (!active || !current) return;
+      current.count++;
+      try { if (current.count === 1) current.hit = aaPrepared(url); }
+      catch { /* unavailable: the command still stands */ }
+    }]);
+  }
+
+  const aaVariable = /^(?:pageURL|referrer|pageName|server|channel|campaign|events|products|purchaseID|transactionID|currencyCode|linkName|linkType|linkTrackVars|linkTrackEvents|(?:eVar|prop|list|hier)\d{1,3})$/;
+
+  function aaVariables(object) {
+    const values = {};
+    if (!object || typeof object !== "object") return values;
+    for (const name of Object.keys(object)) {
+      if (!aaVariable.test(name)) continue;
+      const value = aaOwn(object, name);
+      if (aaFields.includes(name) && !value) continue;
+      if (["string", "number", "boolean"].includes(typeof value)) values[name] = value;
+    }
+    return values;
+  }
+
+  function aaInput(reg, method, args, link, trap) {
+    const evidence = liveCallerEvidence(trap) || {};
+    const s = reg.owner;
+    const overridesAt = link ? 3 : 0;
+    const origins = {};
+    for (const key of aaFields) {
+      const override = aaField(args[overridesAt], key);
+      const value = aaField(s, key);
+      origins[key] = override ? "argument"
+        : override === null || value === null || (!link && args[1]) ? "unavailable"
+        : !value ? "unset"
+        : !reg.previous || reg.previous[key] === null ? "present"
+        : reg.previous[key] !== value ? "changed"
+        : reg.called ? "retained" : "present";
+    }
+    // No DOM trees, callback bodies, visitor objects or SDK internals.
+    const observed = args.slice(0, link ? 5 : 2).map((arg, index) => {
+      if (arg == null || ["string", "number", "boolean"].includes(typeof arg)) return arg;
+      if (index === overridesAt && typeof arg === "object") return aaVariables(arg);
+      if (typeof arg === "function") return "[関数]";
+      return link && index === 0 ? "[リンク要素]" : "[対象外]";
+    });
+    const account = aaOwn(s, "account");
+    const version = aaOwn(s, "version");
+    return captureMessage("api-call", {
+      apiName: "s." + method,
+      arguments: observed,
+      account: typeof account === "string" ? account : "",
+      version: typeof version === "string" ? version : "",
+      origins,
+      directPageCaller: aaOwn(evidence, "directPageCaller"),
+      // Large eVars can exhaust the metadata budget. Keep the command first.
+      variables: aaVariables(s)
+    }, evidence);
+  }
+
+  function aaInvoke(reg, method, original, receiver, args, trap) {
+    const s = reg.owner;
+    const link = method === "tl" || method === "trackLink";
+    let message, observer, skip, pending;
+    const build = { count: 0 };
+    try {
+      // tl delegates to track. The SDK also calls track on ordinary DOM
+      // clicks (even when no hit results) and for trackLight.
+      skip = !link && (reg.insideLink || aaOwn(s, "clickObject") || aaOwn(s, "lightProfileID"));
+      if (!skip) message = aaInput(reg, method, args, link, trap);
+      observer = aaObservers.get(s);
+      // In 2.27.0, track() may drain older callbackWhenReadyToTrack entries
+      // even when the current hit aborts. Read only the known queue; calling
+      // isReadyToTrack() would itself start SDK work.
+      const queue = aaOwn(s, "version") === "2.27.0" && aaOwn(s, "j");
+      pending = Array.isArray(queue) && aaOwn(queue, "length") > 0;
+    } catch {
+      return Reflect.apply(original, receiver, args);
+    }
+    if (skip) return Reflect.apply(original, receiver, args);
+    const parent = observer?.current;
+    if (observer) observer.current = pending ? null : build;
+    if (link) reg.insideLink++;
+    try {
+      return Reflect.apply(original, receiver, args);
+    } finally {
+      if (link) reg.insideLink--;
+      if (observer) observer.current = parent;
+      try {
+        reg.previous = aaState(s);
+        reg.called = true;
+        if (active && message && aaInstances.get(s) === reg) {
+          // A deferred build, or several URLs flushed together, cannot be
+          // assigned to this invocation. Never manufacture a request.
+          if (build.count === 1 && build.hit) Object.assign(message.event.payload, build.hit);
+          window.postMessage(message, "*");
+        }
+      } catch { /* preserve the original return value or exception */ }
+    }
+  }
+
+  function aaWrap(reg, method, apply) {
+    const descriptor = Object.getOwnPropertyDescriptor(reg.owner, method);
+    const original = descriptor?.value;
+    if (typeof original !== "function" || !descriptor.writable) return;
+    if (reg.methods.get(method)?.proxy === original) return;
+    const proxy = new Proxy(original, {
+      apply: function appMeasurementTrap(fn, receiver, args) {
+        if (!active || reg.methods.get(method)?.proxy !== proxy) return Reflect.apply(fn, receiver, args);
+        return apply(fn, receiver, args, appMeasurementTrap);
+      }
+    });
+    Object.defineProperty(reg.owner, method, { ...descriptor, value: proxy });
+    reg.methods.set(method, { proxy, original });
+  }
+
+  function aaAttach(s) {
+    if (!s || typeof s !== "object" || aaOwn(s, "_c") !== "s_c" ||
+        typeof aaOwn(s, "t") !== "function" || typeof aaOwn(s, "tl") !== "function") return;
+    let reg = aaInstances.get(s);
+    if (!reg) {
+      if (aaInstances.size >= 64) return;
+      reg = { owner: s, methods: new Map(), previous: aaState(s), insideLink: 0 };
+      aaInstances.set(s, reg);
+    }
+    for (const method of ["t", "tl", "track", "trackLink"]) {
+      aaWrap(reg, method, (fn, receiver, args, trap) => aaInvoke(reg, method, fn, receiver, args, trap));
+    }
+    aaObserveBuild(s);
+  }
+
+  function aaFactory(owner, name) {
+    let reg = aaFactories.get(owner);
+    if (!reg) {
+      if (aaFactories.size >= 8) return;
+      reg = { owner, methods: new Map() };
+      aaFactories.set(owner, reg);
+    }
+    aaWrap(reg, name, (fn, receiver, args) => {
+      const s = Reflect.apply(fn, receiver, args);
+      try { aaAttach(s); } catch { /* unsupported instance */ }
+      return s;
+    });
+  }
+
+  function scanAppMeasurement() {
+    try {
+      const instances = aaOwn(window, "s_c_il");
+      if (Array.isArray(instances)) {
+        for (let i = 0; i < Math.min(instances.length, 128); i++) {
+          try { aaAttach(aaOwn(instances, i)); } catch { /* unrelated SDK */ }
+        }
+      }
+      aaAttach(aaOwn(window, "s"));
+      const constructor = aaOwn(window, "AppMeasurement");
+      if (typeof constructor === "function" && typeof aaOwn(constructor, "getInstance") === "function") {
+        aaFactory(window, "s_gi");
+        aaFactory(constructor, "getInstance");
+      }
+    } catch { /* Never change a site's initialization if discovery fails. */ }
+  }
+
   let alloyMonitorAttached = false;
   function attachAlloyMonitor() {
     if (alloyMonitorAttached || typeof window.alloy !== "function") {
@@ -2085,6 +2326,22 @@
     }
   }
 
+  function restoreAppMeasurement() {
+    if (aaScriptListener) document.removeEventListener?.("load", aaScriptListener, true);
+    aaScriptListener = null;
+    for (const map of [aaFactories, aaInstances]) {
+      for (const reg of map.values()) {
+        for (const [key, { proxy, original }] of reg.methods) {
+          try {
+            if (aaOwn(reg.owner, key) === proxy) Object.defineProperty(reg.owner, key, { value: original });
+          } catch { /* ownership or writability changed */ }
+        }
+        reg.methods.clear();
+      }
+      map.clear();
+    }
+  }
+
   function scan({ recoverQueueHistory = true } = {}) {
     if (!active) {
       return;
@@ -2096,6 +2353,7 @@
     scanMeta(recoverQueueHistory);
     wrapLineApi();
     scanTikTok();
+    scanAppMeasurement();
     attachAlloyMonitor();
   }
 
@@ -2129,6 +2387,7 @@
     restoreLineApi();
     restoreMetaApi();
     restoreTikTok();
+    restoreAppMeasurement();
   }
 
   function googleRoutingQueue(destinationId) {
@@ -2287,7 +2546,7 @@
         fbq: typeof window.fbq,
         ttq: typeof window.ttq,
         alloy: typeof window.alloy,
-        s: typeof window.s
+        s: typeof aaOwn(window, "s")
       },
       scripts: Array.from(document.scripts || [])
         .map((script) => sanitizeCapturedUrl(script.src))
@@ -2310,6 +2569,10 @@
     active = shouldActivate;
     if (active) {
       scan({ recoverQueueHistory: false });
+      aaScriptListener = event => {
+        if (active && event.target?.tagName === "SCRIPT") scanAppMeasurement();
+      };
+      document.addEventListener("load", aaScriptListener, true);
       emitSnapshot("recording-activated", captureProbeId);
       try { watchMetaBootstrap(); } catch { /* The bounded scan remains available. */ }
       startScanning();

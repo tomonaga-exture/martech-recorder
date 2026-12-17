@@ -18,7 +18,7 @@
           <div>
             <div class="brand-row">
               <h1>MarTech Flight Recorder</h1>
-              <span class="version-badge">MVP 0.2</span>
+              <span class="version-badge">MVP 0.2.1</span>
             </div>
             <p id="pageContext" class="page-context">対象ページを確認しています…</p>
           </div>
@@ -98,6 +98,10 @@
       </header>
 
       <div id="pageCaptureStatus" class="page-capture-status" role="status" aria-live="polite">ページ内入力：接続確認中</div>
+      <div id="saveReminder" class="page-capture-status save-reminder hidden">
+        <span role="status">記録が1,000件以上になりました。必要に応じて「JSON保存」をご利用ください。記録は自動停止しません。</span>
+        <button id="dismissSaveReminder" type="button" class="button button-ghost button-compact">閉じる</button>
+      </div>
 
       <div id="sgtmImportStatus" class="import-progress hidden" role="status" aria-live="polite">
         <span id="sgtmImportStatusText"></span>
@@ -151,6 +155,13 @@
         <button class="tab-button" data-tab="knowledge" type="button">Knowledge</button>
         <button class="tab-button" data-tab="rules" type="button">Rules</button>
         <button class="tab-button" data-tab="about" type="button">About</button>
+        <label class="link-position" title="解析タイムライン・Requests・Downstreamの詳細で、関連する項目へのリンクを表示する位置">
+          移動リンク
+          <select id="detailLinkPosition" aria-label="詳細の移動リンクの位置">
+            <option value="top">上</option>
+            <option value="bottom">下</option>
+          </select>
+        </label>
       </nav>
 
       <main class="main-content">

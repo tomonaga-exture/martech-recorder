@@ -29,6 +29,7 @@ import { buildRequestFieldGroups, buildTimelineFieldGroups, flattenRequestFields
 import { buildRequestRoutes } from "./lib/request-routing.js";
 import { createPanelConnection } from "./lib/panel-connection.js";
 import { createTimelineSelection } from "./lib/timeline-selection.js";
+import { clearRows, patchRows } from "./lib/row-list.js";
 import {
   adobeEdgeRequestIdsFromResponse,
   correlateAssuranceToBrowser
@@ -52,6 +53,7 @@ import {
   extractAdobeSignalSections
 } from "./lib/detail-extractors.js";
 import { formatPageInputCall } from "./lib/page-call.js";
+import { appMeasurementPair } from "./lib/appmeasurement-source.js";
 import { orderedTimelineSections, placementDescription, placementReference, timelinePlacements, reportTimelinePlacements } from "./lib/timeline-order.js";
 import { gtmCallerPresentation } from "./lib/gtm-caller.js";
 import { buildAdobeCallerIndex, resolveAdobeCaller } from "./lib/adobe-tags-caller.js";
@@ -96,6 +98,7 @@ const state = {
   recording: true,
   pageCaptureStatus: "pending",
   preserveLog: false,
+  saveReminderDismissed: false,
   capturePageId: 0,
   capturePageStartedAt: 0,
   documentCapturePageIds: new Map(),
@@ -130,6 +133,7 @@ const state = {
   requestContentMode: "organized",
   timelineContentMode: "organized",
   timelineOrderMode: "estimated",
+  detailLinkPosition: "top",
   fieldGroupOpen: new Map(),
   selectedKnowledgeRuleId: null,
   timelineRuleFilter: "",
@@ -165,6 +169,9 @@ let recalculateTimer = null;
 let adobeEdgeCorrelationGeneration = 0;
 let renderedTraceTransactionId = null;
 const responseContentLoaders = new Map();
+const pendingAdobeLibraryReads = new Map();
+const librarySourceBytes = new WeakMap();
+const networkSourceIds = new Map();
 const adobeEdgeCorrelationRequestIds = new Map();
 const adobeEdgeCorrelationLoads = new Map();
 const networkRequestRevisions = new Map();
@@ -203,9 +210,12 @@ const elements = {
   emptyWarnings: document.querySelector("#emptyWarnings"),
   searchInput: document.querySelector("#searchInput"),
   pageCaptureStatus: document.querySelector("#pageCaptureStatus"),
+  saveReminder: document.querySelector("#saveReminder"),
+  dismissSaveReminder: document.querySelector("#dismissSaveReminder"),
   platformFilter: document.querySelector("#platformFilter"),
   stageFilter: document.querySelector("#stageFilter"),
   timelineOrderMode: document.querySelector("#timelineOrderMode"),
+  detailLinkPosition: document.querySelector("#detailLinkPosition"),
   issuesOnlyFilter: document.querySelector("#issuesOnlyFilter"),
   detectionRuleFilterStatus: document.querySelector("#detectionRuleFilterStatus"),
   detectionRuleFilterLabel: document.querySelector("#detectionRuleFilterLabel"),
@@ -730,14 +740,32 @@ function render(live = false) {
   renderPrivacyToggle();
   renderPreserveLogToggle();
   renderHeader();
+  renderActiveTab(live);
+}
+
+function renderActiveTab(live = false) {
+  if (state.activeTab === "requests") return renderRequests();
+  if (state.activeTab === "traces") return renderTraces();
+  if (state.activeTab === "warnings") return renderWarnings();
+  if (state.activeTab === "knowledge") return renderKnowledge();
+  if (state.activeTab !== "timeline") return;
   renderPlatformFilter();
   renderRuleFilterStatus();
   renderTimeline(live);
-  renderRequests();
-  renderTraces();
-  renderWarnings();
-  renderKnowledge();
   renderDetail();
+}
+
+// A hidden tab can wait for new data, but must not retain cleared or unmasked
+// rows/detail markup after a session reset or a privacy setting change.
+function resetRenderedRecords({ keepActiveDetail = false } = {}) {
+  for (const list of [elements.eventList, elements.requestList, elements.traceList,
+    elements.traceSourceList, elements.warningList, elements.knowledgeList]) clearRows(list);
+  for (const detail of [elements.eventDetail, elements.requestDetail, elements.traceDetail]) {
+    if (keepActiveDetail && detail.closest(".tab-panel.active")) continue;
+    detail.replaceChildren();
+    delete detail.dataset.navigationId;
+  }
+  if (!keepActiveDetail || state.activeTab !== "traces") renderedTraceTransactionId = null;
 }
 
 function renderPreserveLogToggle() {
@@ -798,18 +826,25 @@ function valueVisibilitySummary() {
   ].join("・");
 }
 
+function renderSaveReminder() {
+  // Display heuristic only. The same HTTP can also be a timeline item.
+  const count = Math.max(state.summary.eventCount, state.capturedRequests.length, state.traceTransactions.length);
+  elements.saveReminder.classList.toggle("hidden", state.saveReminderDismissed || count < 1000);
+}
+
 function renderHeader() {
+  renderSaveReminder();
   const displayedPage = sanitizeOutputValue(state.page);
   elements.pageContext.textContent = displayedPage.url
     ? `${displayedPage.title ? `${displayedPage.title} — ` : ""}${displayedPage.url}`
     : "対象ページを確認しています…";
   elements.eventCount.textContent = state.summary.eventCount;
   elements.eventBreakdown.textContent =
-    `ページ内 ${state.summary.pageCount} · HTTP判別 ${state.summary.networkCount} · HTTP Requests ${physicalRequests().length} · Downstream ${state.traceTransactions.length}`;
+    `ページ内 ${state.summary.pageCount} · HTTP判別 ${state.summary.networkCount} · HTTP Requests ${state.capturedRequests.length} · Downstream ${state.traceTransactions.length}`;
   elements.errorCount.textContent = state.summary.errorCount;
   elements.warningCount.textContent = state.summary.warningCount;
   elements.timelineTabCount.textContent = state.summary.eventCount;
-  elements.requestTabCount.textContent = physicalRequests().length;
+  elements.requestTabCount.textContent = state.capturedRequests.length;
   elements.traceTabCount.textContent = state.traceTransactions.length;
   elements.warningTabCount.textContent =
     state.summary.errorCount + state.summary.warningCount + state.summary.infoCount;
@@ -881,6 +916,7 @@ function filteredEvents() {
         event.request?.url,
         requestRouteFor(event)?.label,
         eventRole(event)?.label,
+        isAppMeasurementBeacon(event) ? "Beacon" : "",
         caller?.hasCandidate ? caller.label : "",
         observation.label,
         observation.timePrefix,
@@ -1091,6 +1127,7 @@ function displayedEventName(event) {
 
 function eventSecondaryLabel(event) {
   const labels = [];
+  if (isAppMeasurementBeacon(event) && eventRole(event)?.label !== "Beacon") labels.push("Beacon");
   if (event.destinationId) {
     labels.push(displayedDestinationId(event));
   } else if (event.context?.ruleComponentId) {
@@ -1135,9 +1172,14 @@ function eventSecondaryLabel(event) {
 }
 
 function renderTimeline(live = false) {
+  if (state.activeTab !== "timeline") return;
   if (!timelineSelection.canRender(live)) return;
   const events = filteredEvents();
   const positions = timelinePlacements(state.validatedEvents);
+  const relations = new Map();
+  for (const { pageEventId, networkEventId } of state.pageNetworkLinks) {
+    for (const id of [pageEventId, networkEventId]) relations.set(id, (relations.get(id) || 0) + 1);
+  }
   elements.emptyTimeline.classList.toggle("hidden", events.length > 0);
   const renderRow = (event) => {
     const severity = highestSeverity(event.warnings);
@@ -1145,7 +1187,7 @@ function renderTimeline(live = false) {
     const status = event.request?.status || 0;
     const role = eventRole(event);
     const stage = eventStagePresentation(event);
-    const relationCount = pageNetworkLinksForEvent(event).length;
+    const relationCount = relations.get(event.id) || 0;
     const position = positions.get(event);
     const hitName = placementHitName(position);
     const ref = state.timelineOrderMode !== "separate" ? placementReference(position, formatTime, hitName) : "";
@@ -1178,10 +1220,26 @@ function renderTimeline(live = false) {
       </div>
     `;
   };
-  timelineSelection.replace(timelineSections(events, positions).map(({ label, events: rows }) =>
-    (label ? `<h3 class="timeline-section-label">${escapeHtml(label)} · ${rows.length}件</h3>` : "") +
-    rows.map(renderRow).join("")
-  ).join(""), live);
+  timelineSelection.update(() => {
+    patchRows(elements.eventList, add => {
+      for (const { label, events: rows } of timelineSections(events, positions)) {
+        if (label) add("heading:" + label, [rows.length], () =>
+          `<h3 class="timeline-section-label">${escapeHtml(label)} · ${rows.length}件</h3>`);
+        for (const event of rows) {
+          // Captured fields are immutable per event id. Later observations
+          // can still change badges and the inferred position of older rows.
+          const route = requestRouteFor(event);
+          const pos = positions.get(event);
+          add(event.id, [
+            event.warnings.length, highestSeverity(event.warnings), relations.get(event.id),
+            route?.confidence, route?.label, route?.evidence, state.timelineOrderMode,
+            pos?.kind, pos?.at, pos?.hitAt, state.validatedEvents[pos?.hitIndex]?.id
+          ], () => renderRow(event));
+        }
+      }
+    });
+    timelineSelection.select(state.selectedEventId);
+  }, live);
 }
 
 function physicalRequests() {
@@ -1298,8 +1356,7 @@ function renderLinkEvidence(link) {
   `).join("");
 }
 
-function renderPageNetworkRelation(event) {
-  const links = pageNetworkLinksForEvent(event);
+function renderPageNetworkRelation(event, links) {
   if (links.length === 0) {
     return "";
   }
@@ -1317,17 +1374,7 @@ function renderPageNetworkRelation(event) {
         複数のsendEventが1本のEdge Requestへbatchされる場合があります。
       </p>
       <div class="relation-list">
-        ${links.map((link) => {
-          const relatedEvent = eventForLink(
-            link,
-            isPageInput ? "network" : "page"
-          );
-          if (!relatedEvent) {
-            return "";
-          }
-          const actionAttribute = isPageInput
-            ? `data-open-related-request="${escapeHtml(link.requestGroupId || "")}"`
-            : `data-open-related-page="${escapeHtml(link.pageEventId)}"`;
+        ${links.map(({ link, relatedEvent }) => {
           return `
             <article class="relation-card">
               <div class="relation-card-main">
@@ -1343,9 +1390,6 @@ function renderPageNetworkRelation(event) {
                 )}</strong>
                 <ul class="relation-evidence">${renderLinkEvidence(link)}</ul>
               </div>
-              <button class="button button-ghost button-compact" ${actionAttribute} type="button">
-                ${isPageInput ? "HTTP Requestを見る →" : "ページ入力を見る →"}
-              </button>
             </article>
           `;
         }).join("")}
@@ -1382,6 +1426,110 @@ function pageInputLinksForRequest(requestGroupId) {
     .filter((item) => item.event);
 }
 
+function placeDetailNavigation(root, nav) {
+  const subtitle = root.querySelector(".detail-header .detail-subtitle");
+  if (state.detailLinkPosition === "bottom" || !subtitle) root.append(nav);
+  else subtitle.after(nav);
+}
+
+// Keep existing evidence in place; the same controls move without copying
+// the detail DOM or losing the active field/response/AA-stage selection.
+// The markup must reflect late responses, links and masking changes even
+// when the selected record hasn't changed. Retain only transient UI state.
+function rememberDetailView(root, id) {
+  if (root.dataset.navigationId !== id) return null;
+  const pane = root.closest(".detail-pane");
+  const sections = new Map();
+  for (const section of root.querySelectorAll("details:not([data-field-group])")) {
+    const key = detailSectionKey(section);
+    if (!sections.has(key)) sections.set(key, []);
+    sections.get(key).push(section.open);
+  }
+  const scrolls = [];
+  for (const [index, block] of root.querySelectorAll("pre").entries()) {
+    if (block.scrollTop || block.scrollLeft) {
+      scrolls.push({ index, className: block.className, top: block.scrollTop, left: block.scrollLeft });
+    }
+  }
+  return { top: pane.scrollTop, sections, scrolls };
+}
+
+function detailSectionKey(section) {
+  const label = section.querySelector("summary")?.textContent.trim().split(" — ")[0];
+  return section.className + ":" + label;
+}
+
+function restoreDetailView(root, view) {
+  if (!view) return;
+  for (const section of root.querySelectorAll("details:not([data-field-group])")) {
+    const open = view.sections.get(detailSectionKey(section))?.shift();
+    if (open !== undefined) section.open = open;
+  }
+  if (view.scrolls.length) {
+    const blocks = root.querySelectorAll("pre");
+    for (const { index, className, top, left } of view.scrolls) {
+      if (blocks[index]?.className === className) blocks[index].scrollTo(left, top);
+    }
+  }
+  root.closest(".detail-pane").scrollTop = view.top;
+}
+
+function mountDetailNavigation(root, id, groups = []) {
+  const nav = document.createElement("nav");
+  nav.className = "detail-navigation";
+  nav.setAttribute("aria-label", "関連する項目へ移動");
+  for (const { label, targets, describe, open } of groups) {
+    if (!targets.length) continue;
+    if (targets.length === 1) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button button-ghost button-compact";
+      button.textContent = label + " →";
+      button.addEventListener("click", () => open(targets[0].id));
+      nav.append(button);
+    } else {
+      const select = document.createElement("select");
+      const prompt = `${label}（${targets.length}件）`;
+      select.setAttribute("aria-label", prompt);
+      select.add(new Option(prompt, ""));
+      select.options[0].disabled = true;
+      targets.forEach((target, index) => {
+        select.add(new Option(`${index + 1}. ${describe(target)}`, target.id));
+      });
+      select.selectedIndex = 0;
+      select.addEventListener("change", () => {
+        const targetId = select.value;
+        select.selectedIndex = 0;
+        if (targetId) open(targetId);
+      });
+      nav.append(select);
+    }
+  }
+  // Source-specific buttons exist only for validated matches. Move the
+  // original nodes so their evidence conditions and handlers are unchanged.
+  for (const button of root.querySelectorAll("[data-open-aa-beacon], .appmeasurement-source [data-open-request-page], [data-open-trace-request]")) {
+    button.classList.add("button-compact");
+    nav.append(button);
+  }
+  if (nav.childElementCount) placeDetailNavigation(root, nav);
+  if (root.dataset.navigationId !== id) {
+    root.dataset.navigationId = id;
+    root.closest(".detail-pane")?.scrollTo({ top: 0 });
+  }
+}
+
+function timelineDestination(event) {
+  return [displayedEventName(event), event.platformLabel, displayedDestinationId(event)]
+    .filter(Boolean).join(" · ");
+}
+
+function downstreamNavigation(transactions, shared = false) {
+  return {
+    label: shared ? "同じ通信のDownstream" : "Downstreamを見る", targets: transactions, open: revealTraceTransaction,
+    describe: item => `${traceOriginPresentation(item).label} · ${sanitizeOutputValue(traceServiceLabels(item).join(" + "))} · ${formatTime(item.timestamp)}`
+  };
+}
+
 function revealRequestGroup(requestGroupId) {
   const group = physicalRequests().find((item) =>
     item.id === requestGroupId
@@ -1396,8 +1544,8 @@ function revealRequestGroup(requestGroupId) {
   state.selectedRequestGroupId = requestGroupId;
   state.requestDetailMode = "request";
   state.requestContentMode = "organized";
+  delete elements.requestDetail.dataset.navigationId;
   switchTab("requests");
-  renderRequests();
   window.requestAnimationFrame(() => {
     elements.requestList.querySelector(
       `[data-request-group-id="${CSS.escape(requestGroupId)}"]`
@@ -1422,10 +1570,8 @@ function revealTimelineEvent(eventId) {
     elements.issuesOnlyFilter.checked = false;
   }
   state.selectedEventId = eventId;
+  delete elements.eventDetail.dataset.navigationId;
   switchTab("timeline");
-  renderRuleFilterStatus();
-  renderTimeline();
-  renderDetail();
   window.requestAnimationFrame(() => {
     elements.eventList.querySelector(
       `[data-event-id="${CSS.escape(eventId)}"]`
@@ -1571,9 +1717,20 @@ function filteredRequests() {
 }
 
 function renderRequests() {
+  if (state.activeTab !== "requests") return;
   const requests = filteredRequests();
   elements.emptyRequests.classList.toggle("hidden", requests.length > 0);
-  elements.requestList.innerHTML = requests.map((group) => {
+  const pageInputs = new Map();
+  const traces = new Map();
+  for (const { requestGroupId, pageEventId } of state.pageNetworkLinks) {
+    if (!pageInputs.has(requestGroupId)) pageInputs.set(requestGroupId, new Set());
+    pageInputs.get(requestGroupId).add(pageEventId);
+  }
+  for (const { requestGroupId, transactionId } of state.browserTraceLinks) {
+    if (!traces.has(requestGroupId)) traces.set(requestGroupId, new Set());
+    traces.get(requestGroupId).add(transactionId);
+  }
+  const renderRow = (group) => {
     const displayedUrl = sanitizeUrl(group.request.url, {
       maskPersonalData: state.maskPersonalData,
       maskSecrets: state.maskSecrets
@@ -1583,8 +1740,8 @@ function renderRequests() {
     const meanings = requestMeaningSummaries(group);
     const selected = state.selectedRequestGroupId === group.id;
     const status = Number(group.request.status) || 0;
-    const relatedPageInputCount = pageInputLinksForRequest(group.id).length;
-    const relatedTraceCount = traceTransactionsForRequest(group.id).length;
+    const relatedPageInputCount = pageInputs.get(group.id)?.size || 0;
+    const relatedTraceCount = traces.get(group.id)?.size || 0;
     return `
       <button class="request-row ${selected ? "selected" : ""}" data-request-group-id="${escapeHtml(group.id)}" type="button">
         <span class="event-time">${escapeHtml(formatTime(group.timestamp))}</span>
@@ -1634,20 +1791,18 @@ function renderRequests() {
         </span>
       </button>
     `;
-  }).join("");
-
-  for (const row of elements.requestList.querySelectorAll(
-    "[data-request-group-id]"
-  )) {
-    row.addEventListener("click", () => {
-      state.selectedRequestGroupId = row.dataset.requestGroupId;
-      state.requestDetailMode = "request";
-      state.requestContentMode = "organized";
-      renderRequests();
-      renderRequestDetail();
-    });
-  }
-  renderRequestDetail();
+  };
+  patchRows(elements.requestList, add => {
+    for (const group of requests) {
+      const route = requestRouteFor(group);
+      add(group.id, [
+        networkRequestRevisions.get(group.id), state.selectedRequestGroupId === group.id,
+        pageInputs.get(group.id)?.size, traces.get(group.id)?.size,
+        route?.confidence, route?.label, route?.evidence, ...group.events.map(event => event.id)
+      ], () => renderRow(group));
+    }
+  });
+  renderRequestDetail(requests);
 }
 
 function traceSourceFor(sourceId) {
@@ -1816,8 +1971,8 @@ function revealTraceTransaction(transactionId) {
     elements.traceSearchInput.value = "";
   }
   state.selectedTraceTransactionId = transactionId;
+  delete elements.traceDetail.dataset.navigationId;
   switchTab("traces");
-  renderTraces();
   window.requestAnimationFrame(() => {
     elements.traceList.querySelector(
       `[data-trace-transaction-id="${CSS.escape(transactionId)}"]`
@@ -1829,7 +1984,7 @@ function revealTraceTransaction(transactionId) {
 }
 
 function renderTraceSources() {
-  elements.traceSourceList.innerHTML = state.traceSources.map((source) => {
+  const renderSource = source => {
     const fileName = String(sanitizeOutputValue(source.fileName));
     const isSgtm = source.kind === "sgtm-preview";
     return `
@@ -1845,7 +2000,10 @@ function renderTraceSources() {
           : ""}
       </article>
     `;
-  }).join("");
+  };
+  patchRows(elements.traceSourceList, add => {
+    for (const source of state.traceSources) add(source.id, [source], () => renderSource(source));
+  });
 }
 
 function traceObservationPayload(event) {
@@ -2641,7 +2799,7 @@ function renderSgtmEventProcessing(event, index, total, inboundRequest, links, o
   `;
 }
 
-function renderSgtmTraceDetail(transaction, { transactionChanged = false } = {}) {
+function renderSgtmTraceDetail(transaction) {
   const source = traceSourceFor(transaction.sourceId);
   const rawEvents = sgtmEventsForTransaction(transaction, state.traceEvents);
   const rawPrimaryEventIndex = Math.max(0, rawEvents.findIndex((event) =>
@@ -2800,9 +2958,7 @@ function renderSgtmTraceDetail(transaction, { transactionChanged = false } = {})
     ?.addEventListener("click", (clickEvent) => {
       revealRequestGroup(clickEvent.currentTarget.dataset.openTraceRequest);
     });
-  if (transactionChanged) {
-    elements.traceDetail.closest(".detail-pane")?.scrollTo({ top: 0 });
-  }
+  mountDetailNavigation(elements.traceDetail, transaction.id);
   renderedTraceTransactionId = transaction.id;
 }
 
@@ -2874,8 +3030,10 @@ function renderTraceDetail() {
     return;
   }
 
+  const view = rememberDetailView(elements.traceDetail, transaction.id);
   if (transaction.kind === "sgtm-preview") {
-    renderSgtmTraceDetail(transaction, { transactionChanged });
+    renderSgtmTraceDetail(transaction);
+    restoreDetailView(elements.traceDetail, view);
     return;
   }
 
@@ -2958,17 +3116,19 @@ function renderTraceDetail() {
     ?.addEventListener("click", (event) => {
       revealRequestGroup(event.currentTarget.dataset.openTraceRequest);
     });
-  if (transactionChanged) {
-    elements.traceDetail.closest(".detail-pane")?.scrollTo({ top: 0 });
-  }
+  mountDetailNavigation(elements.traceDetail, transaction.id);
   renderedTraceTransactionId = transaction.id;
+  restoreDetailView(elements.traceDetail, view);
 }
 
 function renderTraces() {
+  if (state.activeTab !== "traces") return;
   renderTraceSources();
   const transactions = filteredTraceTransactions();
   elements.emptyTraces.classList.toggle("hidden", transactions.length > 0);
-  elements.traceList.innerHTML = transactions.map((transaction) => {
+  const linked = new Set(state.browserTraceLinks.map(link => link.transactionId));
+  const diagnostics = new Map(state.browserTraceDiagnostics.map(item => [item.transactionId, item.label]));
+  const renderRow = (transaction) => {
     const source = traceSourceFor(transaction.sourceId);
     const selected = transaction.id === state.selectedTraceTransactionId;
     const browserLink = browserTraceLinkForTransaction(transaction.id);
@@ -3012,16 +3172,13 @@ function renderTraces() {
           : `${transaction.eventIds.length} events`}</span>
       </button>
     `;
-  }).join("");
-
-  for (const row of elements.traceList.querySelectorAll(
-    "[data-trace-transaction-id]"
-  )) {
-    row.addEventListener("click", () => {
-      state.selectedTraceTransactionId = row.dataset.traceTransactionId;
-      renderTraces();
-    });
-  }
+  };
+  patchRows(elements.traceList, add => {
+    for (const tx of transactions) {
+      add(tx.id, [tx, state.selectedTraceTransactionId === tx.id, linked.has(tx.id), diagnostics.get(tx.id)],
+        () => renderRow(tx));
+    }
+  });
   renderTraceDetail();
 }
 
@@ -3242,8 +3399,70 @@ function renderOrganizedRequest(query, body, group) {
   });
 }
 
+function isAppMeasurementBeacon(event) {
+  return event?.stage === "network" && event.platform === "adobe_analytics_appmeasurement" &&
+    !event.context?.transportRole &&
+    /^adobe\.appmeasurement-(?:beacon|page-view|link)$/.test(event.context?.detection?.ruleId);
+}
+
+// Only the instance snapshot belongs in these two cells. Even an explicit
+// argument is separate from the value of s immediately before the call.
+function appMeasurementValues(payload) {
+  const descriptions = {
+    changed: "前回の観測後に変化（設定元不明）",
+    retained: "前回の処理直後と同じ値"
+  };
+  const rows = ["pageURL", "referrer"].map(key => {
+    const value = payload.variables?.[key];
+    const origin = payload.origins?.[key];
+    const hint = typeof origin === "string" && Object.hasOwn(descriptions, origin) ? descriptions[origin] : "";
+    return `<tr>
+      <th scope="row"><code>s.${key}</code></th>
+      <td>${value == null ? "" : escapeHtml(String(value))}${value && hint ? `<small>${hint}</small>` : ""}</td>
+    </tr>`;
+  }).join("");
+  return `<table class="aa-values">
+    <thead><tr><th>項目</th><th>呼出時の <code>s</code> の値</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>
+  <p class="detail-section-description">空欄は、呼出時の <code>s</code> に値を確認できなかった項目です。送信時にSDKが補うことがあり、未送信を意味しません。</p>`;
+}
+
+function renderAppMeasurementSource(event, report = false) {
+  const beacon = isAppMeasurementBeacon(event);
+  const input = event?.stage === "page" && event.source === "appmeasurement";
+  if (!input && !beacon) return "";
+  if (report) return input
+    ? `<details><summary>命令時のページURL・参照元</summary>${appMeasurementValues(event.payload)}</details>` : "";
+  const pair = appMeasurementPair(event, state.validatedEvents);
+  if (beacon) {
+    const page = pair?.page;
+    if (!page) {
+      return `<section class="detail-section appmeasurement-source">
+        <p class="detail-section-description">対応する命令を特定できません。送信値はこのBeaconのQuery／Bodyで確認できます。</p>
+      </section>`;
+    }
+    const caller = gtmCallerPresentation(page);
+    const auto = ["pageURL", "referrer"].filter(key => page.payload.origins?.[key] === "unset" &&
+      page.payload.prepared?.matches?.[key] === true && pair.wire[key]);
+    return `<section class="detail-section appmeasurement-source">
+      <h3>照合した命令：${escapeHtml(page.eventName)} · ${caller?.hasCandidate ? escapeHtml(caller.label) : "呼び出し元不明"}</h3>
+      ${auto.length ? `<p class="detail-section-description">自動取得候補：${auto.join("・")}。呼出時は未設定で、送信値がブラウザの値と一致しました。別のコードが同じ値を設定した可能性もあります。</p>` : ""}
+      <button type="button" class="button button-ghost button-compact" data-open-request-page="${escapeHtml(page.id)}">命令時の引数・変数を見る →</button>
+    </section>`;
+  }
+  return `<section class="detail-section appmeasurement-source">
+    <h3>ページURL・参照元</h3>
+    ${appMeasurementValues(sanitizeOutputValue(event.payload))}
+    ${pair ? `<button type="button" class="button button-ghost button-compact" data-open-aa-beacon="${escapeHtml(pair.beacon.id)}">解析タイムラインで対応するBeaconを見る →</button>` : ""}
+  </section>`;
+}
+
 function renderTimelinePayload(event, displayedPayload, displayedPageInputCall) {
   const isPage = event.stage === "page";
+  const aaInput = isPage && event.source === "appmeasurement";
+  const title = aaInput ? "命令時の引数・変数" : isPage ? "ページ内入力の項目"
+    : isAppMeasurementBeacon(event) ? "Beaconの送信項目" : "イベントの項目";
   const organized = state.timelineContentMode === "organized"
     ? buildTimelineFieldGroups({
         platform: event.platform,
@@ -3260,7 +3479,7 @@ function renderTimelinePayload(event, displayedPayload, displayedPageInputCall) 
     : null;
   return `
     <section class="detail-section timeline-payload-section">
-      <h3>${isPage ? "ページ内入力の項目" : "イベントの項目"} — ${valueVisibilitySummary()}</h3>
+      <h3>${title} — ${valueVisibilitySummary()}</h3>
       <div class="request-response-tabs" role="tablist" aria-label="解析項目の表示">
         ${[["organized", "整理表示"], ["payload", "解析Payload"]].map(([mode, label]) => `
           <button type="button" role="tab" class="request-response-tab ${state.timelineContentMode === mode ? "active" : ""}"
@@ -3269,10 +3488,12 @@ function renderTimelinePayload(event, displayedPayload, displayedPageInputCall) 
       </div>
       <div id="timelinePayloadPanel" class="timeline-payload-panel" role="tabpanel">
         ${organized ? renderFieldGroups(organized, {
-          description: isPage
+          description: aaInput
+            ? "「呼出時」は実行直前の変数、「引数」は命令に渡した値です。"
+            : isPage
             ? "このページ内入力で観測した値です。HTTPのQuery／Bodyではありません。"
             : "選択した解析項目の値です。複数イベントを含む通信では、通信共通の値を出所で区別します。",
-          emptyMessage: "この項目の値はありません。",
+          emptyMessage: aaInput ? "呼び出し時に表示できる引数・変数はありません。実際の送信項目はBeaconで確認できます。" : "この項目の値はありません。",
           limitMessage: "項目表の表示上限に達しました。続きは解析Payloadで確認できます。"
         }) : `<pre class="code-block">${escapeHtml(JSON.stringify(displayedPayload, null, 2))}</pre>`}
       </div>
@@ -3378,8 +3599,9 @@ function renderRequestInitiator(group) {
   </section>`;
 }
 
-function renderRequestDetail() {
-  const group = filteredRequests().find((item) =>
+function renderRequestDetail(requests) {
+  if (state.activeTab !== "requests") return;
+  const group = (requests || filteredRequests()).find((item) =>
     item.id === state.selectedRequestGroupId
   );
   elements.requestDetailEmpty.classList.toggle("hidden", Boolean(group));
@@ -3404,6 +3626,7 @@ function renderRequestDetail() {
   const relatedTraceTransactions = traceTransactionsForRequest(group.id);
   const status = Number(group.request.status) || 0;
 
+  const view = rememberDetailView(elements.requestDetail, group.id);
   elements.requestDetail.innerHTML = `
     <header class="detail-header">
       <div class="detail-kicker">
@@ -3446,6 +3669,7 @@ function renderRequestDetail() {
     </header>
 
     ${renderRequestInitiator(group)}
+    ${renderAppMeasurementSource(group.events.find(isAppMeasurementBeacon))}
     ${renderRequestRouteDetail(group)}
     <div class="detail-metrics">
       <div class="detail-metric">
@@ -3472,7 +3696,7 @@ function renderRequestDetail() {
           <p class="detail-section-description">Web SDKのXDM／DATA一致を根拠にしたsendEvent入力です。単なる時刻の近さだけでは表示しません。</p>
           <div class="relation-list">
             ${relatedPageInputs.map(({ link, event }) => `
-              <button class="relation-card relation-card-button" data-open-request-page="${escapeHtml(event.id)}" type="button">
+              <article class="relation-card">
                 <span class="relation-card-main">
                   <span class="relation-card-heading">
                     <span class="event-platform platform-${escapeHtml(event.platform)}">${escapeHtml(event.platformLabel)}</span>
@@ -3485,8 +3709,7 @@ function renderRequestDetail() {
                     : ""}
                   <span class="relation-evidence-inline">${escapeHtml((link.evidence || []).map((item) => item.detail || item.label).filter(Boolean).join(" · "))}</span>
                 </span>
-                <span class="derived-event-action">ページ入力を見る →</span>
-              </button>
+              </article>
             `).join("")}
           </div>
         </section>
@@ -3513,7 +3736,7 @@ function renderRequestDetail() {
                   ? `記録時刻ベース: ブラウザ開始→sGTM Preview初観測 ${Math.round(deltaMs)}ms${Number.isFinite(responseRemainderMs) && responseRemainderMs >= 0 ? ` · 以後Response完了まで ${Math.round(responseRemainderMs)}ms` : ""}（時計差を含む目安）`
                   : "";
               return `
-                <button class="relation-card relation-card-button" data-open-request-trace="${escapeHtml(transaction.id)}" type="button">
+                <article class="relation-card">
                   <span class="relation-card-main">
                     <span class="relation-card-heading">
                       <span class="event-platform platform-${escapeHtml(origin.platform)}">${escapeHtml(origin.label)}</span>
@@ -3523,8 +3746,7 @@ function renderRequestDetail() {
                     <span class="trace-status-row">${traceStatusChips(transaction)}</span>
                     ${sgtmTiming ? `<span class="relation-evidence-inline">${escapeHtml(sgtmTiming)}</span>` : ""}
                   </span>
-                  <span class="derived-event-action">Downstreamを見る →</span>
-                </button>
+                </article>
               `;
             }).join("")}
           </div>
@@ -3554,50 +3776,18 @@ function renderRequestDetail() {
         : renderRequestPane(displayedUrl, parts, displayedBody, group)}
     </div>
 
-    <section class="detail-section">
-      <h3>このHTTP通信の判別結果</h3>
-      <p class="detail-section-description">URL・Query・Bodyを解析し、媒体・用途・イベント名・送信先IDへ整理した解析タイムライン上の項目です。1通信に複数イベントが含まれる場合は複数行になります。</p>
-      <div class="derived-event-list">
-        ${group.events.length === 0
-          ? '<p class="muted">対応媒体の通信ですが、既知のendpointルールには一致しませんでした。Query・Bodyを確認してください。</p>'
-          : group.events.map((event) => {
-          const role = eventRole(event);
-          return `
-            <button class="derived-event" data-derived-event-id="${escapeHtml(event.id)}" type="button">
-              <span>
-                <span class="event-platform platform-${escapeHtml(event.platform)}">${escapeHtml(event.platformLabel)}</span>
-                ${role ? `<span class="event-role role-${escapeHtml(cssToken(role.role))}">${escapeHtml(role.label)}</span>` : ""}
-              </span>
-              <strong>${escapeHtml(displayedEventName(event))}</strong>
-              <small>${escapeHtml(displayedDestinationId(event) || "送信先IDなし")}</small>
-              <span class="derived-event-action">解析タイムラインで見る →</span>
-            </button>
-          `;
-          }).join("")}
-      </div>
-    </section>
+    ${group.events.length === 0
+      ? '<p class="muted">対応媒体の通信ですが、既知のendpointルールには一致しませんでした。Query・Bodyを確認してください。</p>'
+      : ""}
   `;
 
-  for (const button of elements.requestDetail.querySelectorAll(
-    "[data-derived-event-id]"
-  )) {
-    button.addEventListener("click", () => {
-      revealTimelineEvent(button.dataset.derivedEventId);
-    });
-  }
-  for (const button of elements.requestDetail.querySelectorAll(
-    "[data-open-request-page]"
-  )) {
-    button.addEventListener("click", () => {
-      revealTimelineEvent(button.dataset.openRequestPage);
-    });
-  }
-  for (const button of elements.requestDetail.querySelectorAll(
-    "[data-open-request-trace]"
-  )) {
-    button.addEventListener("click", () => {
-      revealTraceTransaction(button.dataset.openRequestTrace);
-    });
+  mountDetailNavigation(elements.requestDetail, group.id, [
+    { label: "解析タイムラインで見る", targets: group.events, open: revealTimelineEvent, describe: timelineDestination },
+    { label: "ページ入力を見る", targets: relatedPageInputs.map(item => item.event), open: revealTimelineEvent, describe: timelineDestination },
+    downstreamNavigation(relatedTraceTransactions)
+  ]);
+  for (const button of elements.requestDetail.querySelectorAll("[data-open-request-page]")) {
+    button.addEventListener("click", () => revealTimelineEvent(button.dataset.openRequestPage));
   }
   for (const button of elements.requestDetail.querySelectorAll(
     "[data-request-content-mode]"
@@ -3623,6 +3813,7 @@ function renderRequestDetail() {
     });
   }
   bindFieldGroups(elements.requestDetail);
+  restoreDetailView(elements.requestDetail, view);
 }
 
 function renderCaptureTruncationNotice(event) {
@@ -3645,17 +3836,20 @@ function renderCaptureTruncationNotice(event) {
 // expose the same evidence there only when the reader opens the details.
 function renderInputCallPath(event, report = false) {
   const caller = gtmCallerPresentation(event);
-  if (!caller?.hasCandidate) return "";
-  const heading = "この入力を呼んだコードの経路";
+  const aa = event.source === "appmeasurement";
+  if (!caller || (!caller.hasCandidate && !aa)) return "";
+  const heading = aa ? "命令の呼び出し元：" + escapeHtml(caller.hasCandidate ? caller.label : "不明")
+    : "この入力を呼んだコードの経路";
   const evidence = `<p class="detail-section-description">${escapeHtml(caller.evidence)}</p>`;
   if (report) return `<details><summary>${heading}</summary>${evidence}</details>`;
   const links = caller.ids.filter(id => webGtmContainerIndex(id) >= 0).map(id =>
     `<button type="button" class="button button-ghost button-compact" data-open-web-container="${escapeHtml(id)}" title="同じコンテナのプレビューを開きます。この入力に対応する個別イベント・タグ・HTTPは選びません。">${escapeHtml(id)} のWebプレビューを見る →</button>`
   ).join("");
-  return `<section class="detail-section"><h3>${heading}</h3>${evidence}${links}</section>`;
+  return `<section class="detail-section${aa ? " appmeasurement-source" : ""}"><h3>${heading}</h3>${evidence}${links}</section>`;
 }
 
 function renderDetail() {
+  if (state.activeTab !== "timeline") return;
   const visibleEventIds = new Set(filteredEvents().map((item) => item.id));
   if (
     state.selectedEventId &&
@@ -3706,12 +3900,7 @@ function renderDetail() {
   const request = event.request
     ? `
       <section class="detail-section">
-        <div class="detail-section-heading">
-          <h3>HTTP Request</h3>
-          ${linkedRequest
-            ? `<button class="button button-ghost button-compact" data-open-request-group="${escapeHtml(linkedRequest.id)}" type="button">元のHTTP Requestを見る →</button>`
-            : ""}
-        </div>
+        <h3>HTTP Request</h3>
         <pre class="code-block">${escapeHtml(`${event.request.method} ${sanitizeUrl(event.request.url, {
           maskPersonalData: state.maskPersonalData,
           maskSecrets: state.maskSecrets
@@ -3726,12 +3915,17 @@ function renderDetail() {
         <p><code>${escapeHtml(event.source)}</code>のQueue/APIで観測した値または命令です。時刻だけではHTTPへ紐付けません。${
           event.platform === "adobe_web_sdk"
             ? "現在は<code>alloy('sendEvent')</code>のXDM／DATAとEdge logical eventが十分に一致した場合だけ、上の「ページ入力 ↔ HTTP」に表示します。"
-            : "現在のページ入力↔HTTP紐付けはWeb SDKの<code>alloy('sendEvent')</code>だけが対象で、この媒体はリンクしません。"
+            : event.source === "appmeasurement"
+              ? "Beacon側に、一意に照合できた命令だけを表示します。<code>s</code>は説明用の変数名です。引数と変数は主要な項目のみ記録し、DOM要素・関数の中身は省略します。"
+              : "この媒体の入力とHTTPは個別に記録します。"
         }</p>
       </section>
     `
     : "";
-  const pageNetworkRelation = renderPageNetworkRelation(event);
+  const relatedInputs = pageNetworkLinksForEvent(event).map(link => ({
+    link, relatedEvent: eventForLink(link, event.stage === "page" ? "network" : "page")
+  })).filter(item => item.relatedEvent);
+  const pageNetworkRelation = renderPageNetworkRelation(event, relatedInputs);
   const googleConfigExplanation =
     event.stage === "page" &&
     event.eventName === "config" &&
@@ -3743,11 +3937,14 @@ function renderDetail() {
         </section>
       `
       : "";
+  const displayedPayload = sanitizeOutputValue(event.payload);
+  // The pre-track callback runs later; don't present it as part of the call.
+  if (event.source === "appmeasurement") delete displayedPayload.prepared;
   const pageInputCall = event.context?.pageInputCall;
   const displayedPageInputCall = pageInputCall
     ? {
         ...pageInputCall,
-        arguments: sanitizeOutputValue(pageInputCall.arguments)
+        arguments: event.source === "appmeasurement" ? displayedPayload.arguments : sanitizeOutputValue(pageInputCall.arguments)
       }
     : null;
   const reconstructedPageCode = formatPageInputCall(displayedPageInputCall);
@@ -3772,7 +3969,6 @@ function renderDetail() {
       </section>
     `
     : "";
-  const displayedPayload = sanitizeOutputValue(event.payload);
   const displayedValue = sanitizeOutputValue(event.value);
   const displayedCurrency = sanitizeOutputValue(event.currency);
   const displayedKarteVisitorId = displayedVisitorId(event);
@@ -3898,6 +4094,7 @@ function renderDetail() {
       : "";
 
   const timingPosition = timelinePlacements(state.validatedEvents).get(event);
+  const view = rememberDetailView(elements.eventDetail, event.id);
   elements.eventDetail.innerHTML = `
     <header class="detail-header">
       <div class="detail-kicker">
@@ -3940,6 +4137,8 @@ function renderDetail() {
 
     ${renderCaptureTruncationNotice(event)}
     ${renderInputCallPath(event)}
+    ${linkedRequest && isAppMeasurementBeacon(event) && requestInitiatorFor(linkedRequest) ? renderRequestInitiator(linkedRequest) : ""}
+    ${renderAppMeasurementSource(event)}
     ${renderRequestRouteDetail(event)}
     ${pageNetworkRelation}
     ${renderTimelinePayload(event, displayedPayload, displayedPageInputCall)}
@@ -3974,24 +4173,25 @@ function renderDetail() {
   openKnowledgeButton?.addEventListener("click", () => {
     openKnowledgeRule(openKnowledgeButton.dataset.openKnowledge);
   });
-  const openRequestButton = elements.eventDetail.querySelector(
-    "[data-open-request-group]"
-  );
-  openRequestButton?.addEventListener("click", () => {
-    revealRequestGroup(openRequestButton.dataset.openRequestGroup);
-  });
-  for (const button of elements.eventDetail.querySelectorAll(
-    "[data-open-related-request]"
-  )) {
-    button.addEventListener("click", () => {
-      revealRequestGroup(button.dataset.openRelatedRequest);
-    });
+  const destinations = [];
+  if (linkedRequest) {
+    destinations.push(
+      { label: "元のHTTPをRequestsで見る", targets: [linkedRequest], open: revealRequestGroup },
+      downstreamNavigation(traceTransactionsForRequest(linkedRequest.id), linkedRequest.events.length > 1)
+    );
   }
+  destinations.push({
+    label: event.stage === "page" ? "解析タイムラインで送信を見る" : "ページ入力を見る",
+    targets: relatedInputs.map(({ relatedEvent }) => relatedEvent),
+    open: revealTimelineEvent, describe: timelineDestination
+  });
+  mountDetailNavigation(elements.eventDetail, event.id, destinations);
+  restoreDetailView(elements.eventDetail, view);
   for (const button of elements.eventDetail.querySelectorAll(
-    "[data-open-related-page]"
+    "[data-open-request-page], [data-open-aa-beacon]"
   )) {
     button.addEventListener("click", () => {
-      revealTimelineEvent(button.dataset.openRelatedPage);
+      revealTimelineEvent(button.dataset.openRequestPage || button.dataset.openAaBeacon);
     });
   }
 }
@@ -4151,8 +4351,11 @@ function renderKnowledge() {
   }
 
   elements.emptyKnowledge.classList.toggle("hidden", rules.length > 0);
-  elements.knowledgeList.innerHTML = [...grouped.entries()].map(
-    ([group, entry]) => {
+  patchRows(elements.knowledgeList, add => {
+    for (const [group, entry] of grouped) {
+      const counts = entry.rules.map(rule => sessionCounts.get(rule.id) || 0);
+      const selected = entry.rules.some(rule => rule.id === state.selectedKnowledgeRuleId);
+      add(group, [selected && state.selectedKnowledgeRuleId, ...entry.rules, ...counts], () => {
       const detected = entry.rules.reduce(
         (sum, rule) => sum + (sessionCounts.get(rule.id) || 0),
         0
@@ -4170,16 +4373,9 @@ function renderKnowledge() {
           </div>
         </section>
       `;
+      });
     }
-  ).join("");
-
-  for (const button of elements.knowledgeList.querySelectorAll(
-    "[data-timeline-rule]"
-  )) {
-    button.addEventListener("click", () => {
-      filterTimelineByRule(button.dataset.timelineRule);
-    });
-  }
+  });
 }
 
 function openKnowledgeRule(ruleId) {
@@ -4192,7 +4388,6 @@ function openKnowledgeRule(ruleId) {
   elements.knowledgeGroupFilter.value = "all";
   elements.knowledgeRoleFilter.value = "all";
   switchTab("knowledge");
-  renderKnowledge();
   window.requestAnimationFrame(() => {
     document.getElementById(`knowledge-rule-${ruleId}`)?.scrollIntoView({
       block: "center",
@@ -4211,9 +4406,6 @@ function filterTimelineByRule(ruleId) {
     (event) => event.context?.detection?.ruleId === ruleId
   )?.id || null;
   switchTab("timeline");
-  renderRuleFilterStatus();
-  renderTimeline();
-  renderDetail();
 }
 
 function renderWarnings() {
@@ -4222,7 +4414,7 @@ function renderWarnings() {
     severityOrder[left.severity] - severityOrder[right.severity]
   ).map(warningForOutput);
   elements.emptyWarnings.classList.toggle("hidden", items.length > 0);
-  elements.warningList.innerHTML = items.map((item) => `
+  const renderRow = item => `
     <article class="warning-card ${escapeHtml(item.severity)}">
       <span class="warning-icon">${item.severity === "error" ? "!" : item.severity === "warning" ? "△" : "i"}</span>
       <div>
@@ -4233,16 +4425,15 @@ function renderWarnings() {
         ${item.eventIds[0] ? `<button class="button button-ghost" data-finding-event="${escapeHtml(item.eventIds[0])}" type="button">解析項目を見る</button>` : ""}
       </div>
     </article>
-  `).join("");
-
-  for (const button of elements.warningList.querySelectorAll("[data-finding-event]")) {
-    button.addEventListener("click", () => {
-      state.selectedEventId = button.dataset.findingEvent;
-      switchTab("timeline");
-      renderTimeline();
-      renderDetail();
-    });
-  }
+  `;
+  patchRows(elements.warningList, add => {
+    // Validation generates new warning IDs on each pass. The same check
+    // can also yield multiple findings for one event.
+    for (const item of items) {
+      const key = JSON.stringify([item.code, item.eventIds]);
+      add(key, [item.severity, item.title, item.detail], () => renderRow(item));
+    }
+  });
 }
 
 function switchTab(tabName) {
@@ -4253,15 +4444,18 @@ function switchTab(tabName) {
   for (const panel of document.querySelectorAll(".tab-panel")) {
     panel.classList.toggle("active", panel.id === `${tabName}Tab`);
   }
+  renderActiveTab();
 }
 
 function clearSession({ notify = true } = {}) {
   captureGeneration += 1;
+  resetRenderedRecords();
   resetWebGtmPreview();
   cancelSgtmImport();
   cancelGoogleRoutingProbes();
   state.googleRoutingSettings = [];
   state.rawEvents = [];
+  state.saveReminderDismissed = false;
   state.capturedRequests = [];
   state.validatedEvents = [];
   state.pageNetworkLinks = [];
@@ -4279,6 +4473,9 @@ function clearSession({ notify = true } = {}) {
   state.requestContentMode = "organized";
   state.timelineContentMode = "organized";
   state.timelineRuleFilter = "";
+  // The timeline may be hidden for the whole interval when there are no
+  // platforms. Don't let an old filter silently apply to the next capture.
+  elements.platformFilter.value = "all";
   elements.traceSearchInput.value = "";
   state.seenRawPageEventIds.clear();
   state.seenLivePageFingerprintCounts.clear();
@@ -4288,6 +4485,8 @@ function clearSession({ notify = true } = {}) {
   state.networkRequestIdsByIdentity.clear();
   state.networkRequestIdsByBaseIdentity.clear();
   responseContentLoaders.clear();
+  pendingAdobeLibraryReads.clear();
+  networkSourceIds.clear();
   adobeEdgeCorrelationGeneration += 1;
   adobeEdgeCorrelationRequestIds.clear();
   adobeEdgeCorrelationLoads.clear();
@@ -4361,6 +4560,9 @@ async function setRecording(active) {
 }
 
 function buildExportData() {
+  // A save can land between capture and the next debounced validation.
+  // Export the derived items and links for those requests in the same snapshot.
+  if (recalculateTimer !== null) recalculate(true);
   const warnings = state.warnings.map(warningForOutput);
   const warningsById = new Map(
     warnings.map((warning) => [warning.id, warning])
@@ -4370,7 +4572,13 @@ function buildExportData() {
       warnings: eventWarnings,
       ...eventData
     } = event;
-    const { adobeCallerAssetKey, adobeCallerKeys, ...exportContext } = event.context || {};
+    const { adobeCallerAssetKey, adobeCallerKeys, appMeasurementHitKey, ...exportContext } = event.context || {};
+    const exportPayload = sanitizeOutputValue(event.payload, {
+      exportMode: state.maskPersonalData || state.maskSecrets
+    });
+    if (event.source === "appmeasurement" && exportContext.pageInputCall) {
+      exportContext.pageInputCall = { ...exportContext.pageInputCall, arguments: exportPayload.arguments };
+    }
     return sanitizeOutputValue({
       ...eventData,
       destinationId: displayedDestinationId(event),
@@ -4380,9 +4588,7 @@ function buildExportData() {
       eventId: state.maskPersonalData && event.eventId
         ? "[REDACTED:event-id]"
         : event.eventId,
-      payload: sanitizeOutputValue(event.payload, {
-        exportMode: state.maskPersonalData || state.maskSecrets
-      }),
+      payload: exportPayload,
       request: event.request
         ? {
             ...event.request,
@@ -4463,7 +4669,7 @@ function buildExportData() {
   );
   return {
     format: "martech-flight-recorder-session",
-    version: "0.2.0",
+    version: "0.2.1",
     personalDataMasked: state.maskPersonalData,
     secretsMasked: state.maskSecrets,
     preserveLog: state.preserveLog,
@@ -4848,7 +5054,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
     <tr>
       <td>${escapeHtml(timelineTimeLabel(event, reportPositions.get(event), data.events))}${reportPositions.has(event) ? `<br><small>${escapeHtml(placementDescription(event, reportPositions.get(event), state.timelineOrderMode, formatTime, placementHitName(reportPositions.get(event), data.events)))}</small>` : ""}</td>
       <td>${escapeHtml(event.platformLabel)}${event.context?.requestRoute ? `<br><strong>${escapeHtml(event.context.requestRoute.label)}</strong><br><small>${escapeHtml(event.context.requestRoute.evidence)}</small>` : ""}</td>
-      <td>${escapeHtml(eventStagePresentation(event).label)}${renderInputCallPath(event, true)}</td>
+      <td>${escapeHtml(eventStagePresentation(event).label)}${event.platform === "adobe_analytics_appmeasurement" && eventRole(event) ? `<br>${escapeHtml(eventRole(event).label)}` : ""}${renderInputCallPath(event, true)}${renderAppMeasurementSource(event, true)}</td>
       <td><strong>${escapeHtml(event.eventName)}</strong>${event.context?.captureTruncation?.truncated ? "<br><small>取得時に一部省略（保存JSONに省略理由あり）</small>" : ""}</td>
       <td>${escapeHtml(event.value ?? "—")}</td>
       <td>${escapeHtml(event.currency || "—")}</td>
@@ -4946,12 +5152,14 @@ async function loadRules() {
 
 async function loadRecordingPreferences() {
   try {
-    const stored = await chrome.storage.local.get("mfrPreserveLog");
+    const stored = await chrome.storage.local.get(["mfrPreserveLog", "mfrDetailLinkPosition"]);
     state.preserveLog = stored.mfrPreserveLog === true;
+    state.detailLinkPosition = stored.mfrDetailLinkPosition === "bottom" ? "bottom" : "top";
   } catch {
     // A storage failure should not prevent capturing the inspected page.
   }
   renderPreserveLogToggle();
+  elements.detailLinkPosition.value = state.detailLinkPosition;
 }
 
 async function loadBufferedEvents() {
@@ -5008,6 +5216,8 @@ function opaqueNetworkIdentity(value) {
 }
 
 function networkEntryIdentities(entry) {
+  if (!Number.isFinite(Date.parse(entry?.startedDateTime))) return null;
+  const sourceId = entry?._requestId ?? entry?.requestId;
   const rawUrl = String(entry?.request?.url || "");
   const rawBody = String(entry?.request?.postData?.text || "");
   const baseIdentity = [
@@ -5021,6 +5231,8 @@ function networkEntryIdentities(entry) {
   ].join("\n");
   return {
     base: baseIdentity,
+    source: (typeof sourceId === "string" && sourceId) || typeof sourceId === "number"
+      ? opaqueNetworkIdentity(String(sourceId)) : "",
     exact: `${baseIdentity}\n${opaqueNetworkIdentity(rawBody)}`,
     bodyMissing: rawBody === ""
   };
@@ -5039,20 +5251,32 @@ function capturedRequestBodyMissing(request) {
   return request?.rawBody == null || request.rawBody === "";
 }
 
+// Optional transport IDs can disambiguate two otherwise identical requests.
+// A generator-specific ID is not required when only one side supplies it.
+function compatibleNetworkRequestId(candidates, source) {
+  if (!candidates) return "";
+  if (source) {
+    for (const id of candidates) {
+      if (networkSourceIds.get(id) === source) return id;
+    }
+  }
+  if (candidates.size !== 1) return "";
+  const [id] = candidates;
+  return source && networkSourceIds.has(id) ? "" : id;
+}
+
 function existingNetworkRequestId(entry, identities) {
-  const exactRequestId = state.networkRequestIdsByIdentity.get(
-    identities.exact
+  if (!identities) return "";
+  const exactRequestId = compatibleNetworkRequestId(
+    state.networkRequestIdsByIdentity.get(identities.exact), identities.source
   );
   if (exactRequestId) {
     return exactRequestId;
   }
-  const baseRequestIds = state.networkRequestIdsByBaseIdentity.get(
-    identities.base
+  const requestId = compatibleNetworkRequestId(
+    state.networkRequestIdsByBaseIdentity.get(identities.base), identities.source
   );
-  if (!baseRequestIds || baseRequestIds.size !== 1) {
-    return "";
-  }
-  const [requestId] = baseRequestIds;
+  if (!requestId) return "";
   const existingRequest = state.capturedRequests.find((request) =>
     request.id === requestId
   );
@@ -5069,10 +5293,12 @@ function existingNetworkRequestId(entry, identities) {
 }
 
 function registerNetworkRequestIdentity(identities, requestGroupId) {
-  state.networkRequestIdsByIdentity.set(
-    identities.exact,
-    requestGroupId
-  );
+  if (!identities) return;
+  if (identities.source) networkSourceIds.set(requestGroupId, identities.source);
+  if (!state.networkRequestIdsByIdentity.has(identities.exact)) {
+    state.networkRequestIdsByIdentity.set(identities.exact, new Set());
+  }
+  state.networkRequestIdsByIdentity.get(identities.exact).add(requestGroupId);
   if (!state.networkRequestIdsByBaseIdentity.has(identities.base)) {
     state.networkRequestIdsByBaseIdentity.set(identities.base, new Set());
   }
@@ -5084,7 +5310,7 @@ function responseAvailabilityScore(value) {
   return {
     available: 5,
     "not-loaded": 4,
-    loading: 3,
+    loading: 4, // A HAR replay must not replace the same live read with "not-loaded".
     unavailable: 2,
     error: 1,
     omitted: 1
@@ -5115,7 +5341,7 @@ function createNetworkContentLoader(entry) {
   if (typeof entry?.getContent !== "function") {
     return null;
   }
-  return () => new Promise((resolve, reject) => {
+  const read = () => new Promise((resolve, reject) => {
     let settled = false;
     const timeoutId = window.setTimeout(() => {
       if (!settled) {
@@ -5146,6 +5372,10 @@ function createNetworkContentLoader(entry) {
       reject(error);
     }
   });
+  // Assurance and the Response tab can request the same Edge body concurrently.
+  // Share only the outstanding read, not a cache of private response bodies.
+  let pending = null;
+  return () => pending ??= read().finally(() => { pending = null; });
 }
 
 async function loadResponseContent(requestGroupId) {
@@ -5177,15 +5407,18 @@ async function loadResponseContent(requestGroupId) {
   renderRequestDetail();
   try {
     const { content, encoding } = await loader();
+    if (!state.capturedRequests.includes(capturedRequest)) return;
+    responseContentLoaders.delete(requestGroupId);
     capturedRequest.response = attachResponseContent(
       capturedRequest.response,
       content,
       { encoding }
     );
   } catch (error) {
+    if (!state.capturedRequests.includes(capturedRequest)) return;
     capturedRequest.response = {
       ...capturedRequest.response,
-      availability: "error",
+      availability: responseContentLoaders.has(requestGroupId) ? "not-loaded" : "error",
       body: null,
       error: String(error?.message || error || "Responseを取得できませんでした。")
     };
@@ -5208,11 +5441,9 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
   }
   const generation = captureGeneration;
   const requestIdentities = networkEntryIdentities(entry);
-  const reservedRequestGroupId = existingNetworkRequestId(
-    entry,
-    requestIdentities
-  ) ||
-    `request-${Date.now()}-${++requestSequence}`;
+  // An ID-less provisional capture may be claimed by a different transport
+  // while getContent is pending. Reuse only an ID still matched at completion.
+  const reservedRequestGroupId = `request-${Date.now()}-${++requestSequence}`;
 
   const contentLoader = createNetworkContentLoader(entry);
   const finalizeEntry = ({
@@ -5230,7 +5461,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
       (typeof inlineResponseContent === "string"
         ? inlineResponseContent
         : "");
-    const events = parseNetworkEntries(entry, {
+    let events = parseNetworkEntries(entry, {
       responseContent: contentForClassification,
       requestGroupId
     });
@@ -5262,6 +5493,12 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
         responseContent,
         { encoding: responseEncoding }
       );
+      // HAR may supply a size only on the later entry. Retain just the byte
+      // count of the full read, independent of the bounded preview.
+      if (responseCapture.availability === "available") {
+        librarySourceBytes.set(responseCapture, /[^\x00-\x7F]/.test(responseContent)
+          ? new TextEncoder().encode(responseContent).length : responseContent.length);
+      }
     }
     const capturedRequest = {
       id: requestGroupId,
@@ -5296,12 +5533,38 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
       classified: events.length > 0 || Boolean(existingRequest?.classified)
     };
 
-    if (
-      existingRequest &&
-      networkCaptureScore(capturedRequest) <= networkCaptureScore(existingRequest)
-    ) {
+    let scoreDelta = existingRequest
+      ? networkCaptureScore(capturedRequest) - networkCaptureScore(existingRequest)
+      : 1;
+    if (needsAdobeLibraryContent && existingRequest &&
+        existingRequest.request.status === capturedRequest.request.status) {
+      // For the same response, a better duration is not a better body. A
+      // shorter (or timed-out) late read must not undo source classification.
+      const sourceDelta = responseCapture.originalChars - existingRequest.response.originalChars;
+      if (sourceDelta > 0) scoreDelta = 1;
+      if (scoreDelta > 0) {
+        if (sourceDelta < 0) {
+          // Keep the events parsed from the full source, which may extend
+          // beyond the preview. Only supplement the missing HTTP metadata.
+          capturedRequest.response = existingRequest.response;
+          capturedRequest.family = existingRequest.family;
+          events = state.rawEvents
+            .filter(event => event.stage === "network" && event.context?.requestGroupId === requestGroupId)
+            .map(event => ({ ...event, request: { ...capturedRequest.request } }));
+        }
+        for (const metadata of [capturedRequest.request, ...events.map(event => event.request)]) {
+          metadata.duration ||= existingRequest.request.duration;
+          metadata.mimeType ||= existingRequest.request.mimeType;
+        }
+      }
+    }
+    if (scoreDelta <= 0) {
       // getHAR and onRequestFinished may expose different amounts of evidence
       // for the same HTTP. Do not replace a better capture or add a second hit.
+      if (existingRequest.response.availability === "loading" && responseCapture.availability === "not-loaded") {
+        // Keep the replay as a retry only until the ongoing preview resolves.
+        responseContentLoaders.set(requestGroupId, contentLoader);
+      }
       if (callerEvidence !== existingRequest.callerEvidence) {
         existingRequest.callerEvidence = callerEvidence;
         scheduleRecalculate();
@@ -5369,18 +5632,79 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
   const needsAdobeLibraryContent =
     /(?:appmeasurement|librarycode_source|adobedtm\.com|\/at(?:\.min)?\.js(?:[?#]|$))/i
       .test(url);
-  if (needsAdobeLibraryContent && contentLoader) {
-    contentLoader().then(({ content, encoding }) => {
-      finalizeEntry({
-        responseContent: content,
-        responseEncoding: encoding
-      });
-    }).catch(() => {
-      finalizeEntry();
-    });
+  const inline = entry.response?.content;
+  if (!needsAdobeLibraryContent || !contentLoader) {
+    finalizeEntry();
     return;
   }
-  finalizeEntry();
+
+  // Live and startup HAR entries may be separate objects. Only coordinate
+  // exact identities on the same page, never URL-only or provisional aliases.
+  const readKey = requestIdentities
+    ? `${capturePageId}\n${requestIdentities.exact}` : "";
+  const source = requestIdentities?.source || "";
+  function readLibrary(expired = null) {
+    if (generation !== captureGeneration) return;
+    const reads = pendingAdobeLibraryReads.get(readKey) || new Map();
+    // Distinct explicit transport IDs must never wait for one another.
+    const pending = reads.get(source) || (reads.size === 1 &&
+      (source ? reads.get("") : reads.values().next().value));
+    if (pending && pending !== expired) {
+      // Coalesce fast replays, but let another loader try promptly if the
+      // first callback stalls. Recheck both the session and the cache once.
+      let resumed = false;
+      const resume = () => {
+        if (resumed) return;
+        resumed = true;
+        window.clearTimeout(timer);
+        readLibrary(pending);
+      };
+      const timer = window.setTimeout(resume, 100);
+      pending.then(resume, resume);
+      return;
+    }
+    const priorId = readKey && compatibleNetworkRequestId(
+      state.networkRequestIdsByIdentity.get(requestIdentities.exact), requestIdentities.source
+    );
+    const prior = priorId && state.capturedRequests.find(item => item.id === priorId);
+    if (prior && prior.capturePageId === capturePageId &&
+        librarySourceBytes.get(prior.response) >= Math.max(prior.response.contentSize, Number(inline?.size) || 0) &&
+        !(typeof inline?.text === "string" && inline.text.length > prior.response.originalChars) &&
+        (prior.request.status === Number(entry.response?.status) || networkEntryIsProvisional(entry))) {
+      // Preserve full-source classification even when the saved preview was truncated.
+      const improvesMetadata = (!prior.request.duration && entry.time > 0) ||
+        (!prior.request.mimeType && inline?.mimeType);
+      if (!improvesMetadata) {
+        registerNetworkRequestIdentity(requestIdentities, prior.id);
+        const evidence = reconcileRequestCaller(prior.callerEvidence, extractRequestCallerEvidence(entry));
+        if (evidence !== prior.callerEvidence) {
+          prior.callerEvidence = evidence;
+          scheduleRecalculate();
+        }
+        return;
+      }
+      if (!prior.response.truncated &&
+          (prior.response.contentSize > 0 || Number(inline?.size) > 0)) {
+        finalizeEntry({ responseContent: prior.response.body, responseEncoding: prior.response.encoding });
+        return;
+      }
+    }
+    const read = contentLoader().then(({ content, encoding }) => {
+      // A shorter callback can also arrive with a complete inline HAR body.
+      // Compare only unencoded text from this very entry.
+      const useInline = !encoding && !inline?.encoding && typeof inline?.text === "string" &&
+        inline.text.length > content.length && inline.text.startsWith(content);
+      finalizeEntry({ responseContent: useInline ? inline.text : content, responseEncoding: encoding });
+    }).catch(() => finalizeEntry()).finally(() => {
+      if (reads.get(source) === read) reads.delete(source);
+      if (!reads.size && pendingAdobeLibraryReads.get(readKey) === reads) pendingAdobeLibraryReads.delete(readKey);
+    });
+    if (readKey) {
+      reads.set(source, read);
+      pendingAdobeLibraryReads.set(readKey, reads);
+    }
+  }
+  readLibrary();
 }
 
 function loadHistoricalNetworkRequests() {
@@ -5711,7 +6035,7 @@ async function importAssuranceFiles(fileList) {
   if (importedCount > 0) {
     await loadAdobeEdgeResponseIdsForTraceLinking();
     recalculateBrowserTraceLinks();
-    render();
+    renderHeader();
     switchTab("traces");
     showToast(
       `${importedCount}ファイル、${importedTransactionCount}件のEdge取引を読み込みました。`
@@ -5784,7 +6108,7 @@ async function importSgtmFiles(fileList) {
 
     if (importedCount > 0) {
       recalculateBrowserTraceLinks();
-      render();
+      renderHeader();
       switchTab("traces");
       showToast(
         `${importedCount}ファイル、${importedTransactionCount}件のsGTM取引を読み込みました。`
@@ -5836,6 +6160,19 @@ for (const button of document.querySelectorAll(".tab-button")) {
   button.addEventListener("click", () => switchTab(button.dataset.tab));
 }
 
+elements.detailLinkPosition.addEventListener("change", async () => {
+  state.detailLinkPosition = elements.detailLinkPosition.value === "bottom" ? "bottom" : "top";
+  for (const root of [elements.eventDetail, elements.requestDetail, elements.traceDetail]) {
+    const nav = root.querySelector(".detail-navigation");
+    if (nav) placeDetailNavigation(root, nav);
+  }
+  try {
+    await chrome.storage.local.set({ mfrDetailLinkPosition: state.detailLinkPosition });
+  } catch {
+    showToast("移動リンクの位置はこのパネルだけに反映されます。", "error");
+  }
+});
+
 elements.timelineOrderMode.addEventListener("change", () => {
   state.timelineOrderMode = elements.timelineOrderMode.value === "separate" ? "separate" : "estimated";
   renderTimeline();
@@ -5865,10 +6202,30 @@ for (const control of [
   control.addEventListener("change", renderKnowledge);
 }
 
+elements.knowledgeList.addEventListener("click", event => {
+  const button = event.target.closest("[data-timeline-rule]");
+  if (button) filterTimelineByRule(button.dataset.timelineRule);
+});
+elements.warningList.addEventListener("click", event => {
+  const button = event.target.closest("[data-finding-event]");
+  if (button) revealTimelineEvent(button.dataset.findingEvent);
+});
+elements.requestList.addEventListener("click", event => {
+  const row = event.target.closest("[data-request-group-id]");
+  if (!row) return;
+  state.selectedRequestGroupId = row.dataset.requestGroupId;
+  state.requestDetailMode = "request";
+  state.requestContentMode = "organized";
+  renderRequests();
+});
 elements.requestSearchInput.addEventListener("input", renderRequests);
-elements.requestSearchInput.addEventListener("change", renderRequests);
+elements.traceList.addEventListener("click", event => {
+  const row = event.target.closest("[data-trace-transaction-id]");
+  if (!row) return;
+  state.selectedTraceTransactionId = row.dataset.traceTransactionId;
+  renderTraces();
+});
 elements.traceSearchInput.addEventListener("input", renderTraces);
-elements.traceSearchInput.addEventListener("change", renderTraces);
 
 webGtmControls.ImportButton.addEventListener("click", () => webGtmControls.FileInput.click());
 webGtmControls.FileInput.addEventListener("change", () => {
@@ -5965,14 +6322,9 @@ elements.toggleRecordingButton.addEventListener("click", () => {
 
 elements.toggleMaskButton.addEventListener("click", () => {
   state.maskPersonalData = !state.maskPersonalData;
+  resetRenderedRecords({ keepActiveDetail: true });
   renderWebGtmPreview();
-  renderPrivacyToggle();
-  renderHeader();
-  renderTimeline();
-  renderRequests();
-  renderTraces();
-  renderWarnings();
-  renderDetail();
+  render();
   showToast(
     state.maskPersonalData
       ? "個人値・識別子をマスク表示します。"
@@ -5982,14 +6334,9 @@ elements.toggleMaskButton.addEventListener("click", () => {
 
 elements.toggleSecretsButton.addEventListener("click", () => {
   state.maskSecrets = !state.maskSecrets;
+  resetRenderedRecords({ keepActiveDetail: true });
   renderWebGtmPreview();
-  renderPrivacyToggle();
-  renderHeader();
-  renderTimeline();
-  renderRequests();
-  renderTraces();
-  renderWarnings();
-  renderDetail();
+  render();
   showToast(
     state.maskSecrets
       ? "APIキー・token・Authorization・password等をマスク表示します。"
@@ -6016,6 +6363,10 @@ elements.reloadButton.addEventListener("click", async () => {
 });
 
 elements.clearButton.addEventListener("click", () => clearSession());
+elements.dismissSaveReminder.addEventListener("click", () => {
+  state.saveReminderDismissed = true;
+  renderSaveReminder();
+});
 elements.cancelSgtmImportButton.addEventListener("click", () => {
   cancelSgtmImport();
   showToast("sGTM JSONの読み込みを中止しました。");

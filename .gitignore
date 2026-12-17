@@ -19,6 +19,7 @@
 !/lib/adobe-tags-caller.js
 !/lib/analytics-disposition.js
 !/lib/analytics-identity.js
+!/lib/appmeasurement-source.js
 !/lib/assurance-import.js
 !/lib/assurance-linker.js
 !/lib/assurance-summary.js
@@ -34,6 +35,7 @@
 !/lib/request-presentation.js
 !/lib/request-routing.js
 !/lib/response-preview.js
+!/lib/row-list.js
 !/lib/sgtm-diagnostics.js
 !/lib/sgtm-failures.js
 !/lib/sgtm-file-reader.js
