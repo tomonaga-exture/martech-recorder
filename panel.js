@@ -64,11 +64,13 @@ import { extractRequestCallerEvidence, reconcileRequestCaller, resolveRequestCal
 import { DETECTION_KNOWLEDGE } from "./lib/detection-rules.js";
 import { DEFAULT_RULES, validateEvents } from "./lib/validator.js";
 import {
+  MAX_RESPONSE_PREVIEW_CHARS,
   attachResponseContent,
   createResponseCapture,
   resolveResponseHeaderValue
 } from "./lib/response-preview.js";
 import {
+  collectLinkedSensitiveValues,
   downloadBlob,
   escapeHtml,
   formatTime,
@@ -177,6 +179,9 @@ let renderedTraceTransactionId = null;
 const responseContentLoaders = new Map();
 const pendingAdobeLibraryReads = new Map();
 const librarySourceBytes = new WeakMap();
+// Keep only validated IDs with their source response, never the large
+// untrimmed body or a projected request ID that can later change.
+const previewEdgeIds = new WeakMap();
 const adobeEdgeCorrelationRequestIds = new Map();
 const adobeEdgeCorrelationLoads = new Map();
 const networkRequestRevisions = new Map();
@@ -295,6 +300,7 @@ function sanitizeUrlStrings(
   {
     maskPersonalData = state.maskPersonalData,
     maskSecrets = state.maskSecrets,
+    linkedValues,
     relatedBody
   } = {},
   seen = new WeakSet()
@@ -302,11 +308,12 @@ function sanitizeUrlStrings(
   if (typeof value === "string") {
     if (relatedBody && /^\/(?!\/)/.test(value)) {
       const base = "https://sgtm.invalid";
-      return sanitizeUrl(base + value, { relatedBody, maskPersonalData, maskSecrets }).slice(base.length);
+      return sanitizeUrl(base + value, { relatedBody, linkedValues, maskPersonalData, maskSecrets }).slice(base.length);
     }
     return /^https?:\/\//i.test(value)
       ? sanitizeUrl(value, {
           relatedBody,
+          linkedValues,
           maskPersonalData,
           maskSecrets
         })
@@ -323,6 +330,7 @@ function sanitizeUrlStrings(
     const output = value.map((item) =>
       sanitizeUrlStrings(item, {
         relatedBody,
+        linkedValues,
         maskPersonalData,
         maskSecrets
       }, seen)
@@ -334,6 +342,7 @@ function sanitizeUrlStrings(
     Object.entries(value).map(([key, child]) => [
       key,
       sanitizeUrlStrings(child, {
+        linkedValues,
         relatedBody: (key === "url" || key === "headers") && Object.hasOwn(value, "body")
           ? { body: value.body } : relatedBody,
         maskPersonalData,
@@ -345,7 +354,7 @@ function sanitizeUrlStrings(
   return output;
 }
 
-function sanitizeOutputValue(value, { exportMode = false, relatedUrl, relatedBody } = {}) {
+function sanitizeOutputValue(value, { exportMode = false, relatedUrl, relatedBody, linkedValues } = {}) {
   // Query and body may contain the same secret under different names.
   // Feed the unmasked keys into alias detection, never into the output.
   let relatedValues;
@@ -355,6 +364,7 @@ function sanitizeOutputValue(value, { exportMode = false, relatedUrl, relatedBod
     } catch { /* No query aliases for an invalid URL. */ }
   }
   return redactAndInspect(sanitizeUrlStrings(value, {
+    linkedValues,
     maskPersonalData: state.maskPersonalData,
     maskSecrets: state.maskSecrets
   }), {
@@ -673,9 +683,8 @@ function requestGoogleRoutingSettings(request, events) {
 
 function recalculateBrowserTraceLinks() {
   const capturedRequests = state.capturedRequests.map((request) => {
-    const correlationRequestIds = adobeEdgeCorrelationRequestIds.get(
-      request.id
-    );
+    const correlationRequestIds = previewEdgeIds.get(request.response) ??
+      adobeEdgeCorrelationRequestIds.get(request.id);
     if (!correlationRequestIds) {
       return request;
     }
@@ -1127,7 +1136,13 @@ function timelineSections(events, positions) {
   return orderedTimelineSections(events, state.timelineOrderMode, positions);
 }
 
-function displayedDestinationId(event) {
+function eventMaskContext(event, group) {
+  const id = event?.context?.requestGroupId;
+  const source = group || (id && state.capturedRequests?.find(r => r.id === id));
+  return { relatedBody: source?.rawBody ?? event?.payload, relatedUrl: event?.request?.url };
+}
+
+function displayedDestinationId(event, options) {
   if (!event?.destinationId) {
     return "";
   }
@@ -1136,7 +1151,7 @@ function displayedDestinationId(event) {
     : "destination_id";
   return sanitizeOutputValue({
     [key]: event.destinationId
-  })[key];
+  }, options ?? eventMaskContext(event))[key];
 }
 
 function displayedVisitorId(event) {
@@ -1175,29 +1190,29 @@ function karteAssetLabel(event) {
 }
 
 function displayedEventName(event) {
-  const id = event?.context?.requestGroupId;
-  const relatedBody = id && state.capturedRequests?.find(r => r.id === id)?.rawBody;
-  return String(sanitizeOutputValue(event?.eventName || "", { relatedBody, relatedUrl: event?.request?.url }));
+  return String(sanitizeOutputValue(event?.eventName || "", eventMaskContext(event)));
 }
 
 function eventSecondaryLabel(event) {
+  const options = eventMaskContext(event);
+  const values = sanitizeOutputValue({ value: event.value, currency: event.currency, tx: event.transactionId }, options);
   const labels = [];
   if (isAppMeasurementBeacon(event) && eventRole(event)?.label !== "Beacon") labels.push("Beacon");
   if (event.destinationId) {
-    labels.push(displayedDestinationId(event));
+    labels.push(displayedDestinationId(event, options));
   } else if (event.context?.ruleComponentId) {
     labels.push(event.context.ruleComponentId);
   } else if (event.context?.accountScope === "global") {
     labels.push(event.context.accountScopeLabel || "共通設定");
   }
   if (event.value != null) {
-    labels.push(`${event.value}${event.currency ? ` ${event.currency}` : ""}`);
+    labels.push(`${values.value}${values.currency ? ` ${values.currency}` : ""}`);
   }
   if (event.transactionId) {
     labels.push(
       state.maskPersonalData
         ? "tx:[MASKED]"
-        : `tx:${event.transactionId}`
+        : `tx:${values.tx}`
     );
   }
   if (event.context?.viaCustomEndpoint) {
@@ -1728,15 +1743,16 @@ function requestMeaningSummaries(group) {
     knowledgeById
   ).map((summary) => {
     const event = eventsById.get(summary.eventId);
+    const options = { relatedBody: group.rawBody, relatedUrl: group.request.url };
     return {
       ...summary,
       originLabel: String(sanitizeOutputValue(summary.originLabel)),
       roleLabel: String(sanitizeOutputValue(summary.roleLabel)),
-      eventName: String(sanitizeOutputValue(summary.eventName, { relatedBody: group.rawBody, relatedUrl: group.request.url })),
+      eventName: String(sanitizeOutputValue(summary.eventName, options)),
       destinationId: event
-        ? displayedDestinationId(event)
-        : String(sanitizeOutputValue(summary.destinationId)),
-      title: String(sanitizeOutputValue(summary.title)),
+        ? displayedDestinationId(event, eventMaskContext(event, group))
+        : String(sanitizeOutputValue(summary.destinationId, options)),
+      title: String(sanitizeOutputValue(summary.title, options)),
       provenance: String(sanitizeOutputValue(summary.provenance))
     };
   });
@@ -2889,8 +2905,8 @@ function renderSgtmTraceDetail(transaction) {
   const rawPrimaryEventIndex = Math.max(0, rawEvents.findIndex((event) =>
     event.id === transaction.primaryEventId
   ));
-  const events = sanitizeOutputValue(rawEvents);
-  const displayedTransaction = sanitizeOutputValue(transaction);
+  const displayed = sgtmTraceForOutput(transaction, rawEvents);
+  const { transaction: displayedTransaction, events } = displayed;
   const primaryEvent = events[rawPrimaryEventIndex] || events[0] || {};
   const primaryPayload = primaryEvent.payload || {};
   const inboundRequest = displayedTransaction.inboundRequest ||
@@ -2920,8 +2936,8 @@ function renderSgtmTraceDetail(transaction) {
   const responseBody = inboundResponse.parsedBody ?? inboundResponse.body ?? null;
   const traceEventsById = new Map(events.map((event) => [event.id, event]));
   const firingLinks = sgtmFiringLinksByEvent(events, outboundRequests);
-  const failures = sgtmFailureSummaryForOutput(transaction, rawEvents);
-  const suppressions = sgtmSuppressionSummaryForOutput(transaction, rawEvents);
+  const failures = sgtmFailureSummaryForOutput(transaction, rawEvents, displayed);
+  const suppressions = sgtmSuppressionSummaryForOutput(transaction, rawEvents, displayed);
 
   elements.traceDetail.innerHTML = `
     <header class="detail-header">
@@ -3212,6 +3228,7 @@ function renderTraces() {
   elements.emptyTraces.classList.toggle("hidden", transactions.length > 0);
   const linked = new Set(state.browserTraceLinks.map(link => link.transactionId));
   const diagnostics = new Map(state.browserTraceDiagnostics.map(item => [item.transactionId, item.label]));
+  let eventsById;
   const renderRow = (transaction) => {
     const source = traceSourceFor(transaction.sourceId);
     const selected = transaction.id === state.selectedTraceTransactionId;
@@ -3225,7 +3242,14 @@ function renderTraces() {
     ));
     const sgtmEventCount = transaction.eventCount ||
       transaction.eventIds?.length || 0;
-    const sgtmEventLabel = isSgtm ? sanitizeOutputValue(transaction.eventName || "event", { relatedBody: transaction }) : "";
+    let sgtmEventLabel = "";
+    if (isSgtm) {
+      eventsById ??= new Map(state.traceEvents.map(event => [event.id, event]));
+      const events = transaction.eventIds.map(id => eventsById.get(id)).filter(Boolean);
+      sgtmEventLabel = sanitizeOutputValue(transaction.eventName || "event", {
+        relatedBody: { transaction, events }
+      });
+    }
     const sgtmMoreLabel = sgtmEventCount > 1
       ? ` +${sgtmEventCount - 1}`
       : "";
@@ -4107,13 +4131,15 @@ function drawEventDetail() {
       </section>
     `
     : "";
-  const displayedValue = sanitizeOutputValue(event.value);
-  const displayedCurrency = sanitizeOutputValue(event.currency);
+  const eventOptions = eventMaskContext(event, linkedRequest);
+  const { value: displayedValue, currency: displayedCurrency } = sanitizeOutputValue(
+    { value: event.value, currency: event.currency }, eventOptions
+  );
   const displayedKarteVisitorId = displayedVisitorId(event);
   const detection = event.context?.detection;
   const detectionRule = knowledgeById.get(detection?.ruleId);
   const displayedEvidence = (detection?.evidence || []).map((item) =>
-    sanitizeOutputValue(item)
+    sanitizeOutputValue(item, eventOptions)
   );
   const transportTarget = String(sanitizeOutputValue(
     event.context?.preflightFor ||
@@ -4153,7 +4179,8 @@ function drawEventDetail() {
     `
     : "";
 
-  const adobeSignalSections = extractAdobeSignalSections(event);
+  // Extract after masking: an AA eVar can copy an identifier from XDM.
+  const adobeSignalSections = extractAdobeSignalSections({ ...event, payload: displayedPayload });
   const adobeAnalysis =
     event.context?.adobeServices?.length > 0 ||
     adobeSignalSections.length > 0
@@ -4170,7 +4197,6 @@ function drawEventDetail() {
         </p>
         <div class="adobe-signal-grid">
           ${adobeSignalSections.map((section) => {
-            const displayedSignal = sanitizeOutputValue(section.value);
             return `
               <article class="adobe-signal-card signal-${escapeHtml(section.key)}">
                 <header>
@@ -4180,7 +4206,7 @@ function drawEventDetail() {
                     : '<span class="signal-scope">このevent</span>'}
                 </header>
                 <code class="signal-path">${escapeHtml(section.path)}</code>
-                <pre class="code-block signal-code">${escapeHtml(JSON.stringify(displayedSignal, null, 2))}</pre>
+                <pre class="code-block signal-code">${escapeHtml(JSON.stringify(section.value, null, 2))}</pre>
               </article>
             `;
           }).join("")}
@@ -4708,7 +4734,7 @@ async function setRecording(active) {
   }
 }
 
-function buildExportData() {
+function buildExportData({ sgtmFailureSummaries, sgtmSuppressionSummaries } = {}) {
   // A save can land between capture and the next debounced validation.
   // Export the derived items and links for those requests in the same snapshot.
   if (recalculateTimer !== null) recalculate(true);
@@ -4733,7 +4759,7 @@ function buildExportData() {
     }
     return sanitizeOutputValue({
       ...eventData,
-      destinationId: displayedDestinationId(event),
+      destinationId: displayedDestinationId(event, { relatedBody: relatedBody ?? event.payload, relatedUrl: event.request?.url }),
       transactionId: state.maskPersonalData && event.transactionId
         ? "[REDACTED:transaction-id]"
         : event.transactionId,
@@ -4806,21 +4832,33 @@ function buildExportData() {
     structuredClone(state.traceSources),
     { exportMode: state.maskPersonalData || state.maskSecrets }
   );
-  const traceEvents = sanitizeOutputValue(
-    traceEventsForOutput(state.traceEvents),
-    { exportMode: state.maskPersonalData || state.maskSecrets }
-  );
-  const traceTransactions = sanitizeOutputValue(
-    structuredClone(state.traceTransactions),
-    { exportMode: state.maskPersonalData || state.maskSecrets }
-  );
-  // Keep structural references even if an event ID is masked differently in
-  // the two collections. traceEventsForOutput preserves the original order.
+  // Keep Assurance's existing alias scope and the original array positions.
+  // Each sGTM group is projected separately with all its logical events.
+  const traceOptions = { exportMode: state.maskPersonalData || state.maskSecrets };
   const eventPositions = new Map(state.traceEvents.map((event, index) => [event.id, index]));
+  const groupedPositions = new Set();
+  const positionsByTransaction = state.traceTransactions.map(transaction => {
+    if (transaction.kind !== "sgtm-preview") return null;
+    const positions = (transaction.eventIds || []).map(id => eventPositions.get(id) ?? null);
+    for (const position of positions) if (position !== null) groupedPositions.add(position);
+    return positions;
+  });
+  const traceEvents = sanitizeOutputValue(traceEventsForOutput(
+    state.traceEvents.map((event, i) => groupedPositions.has(i) ? null : event)
+  ), traceOptions);
+  const traceTransactions = sanitizeOutputValue(
+    state.traceTransactions.map((tx, i) => positionsByTransaction[i] ? null : tx), traceOptions
+  );
   state.traceTransactions.forEach((transaction, index) => {
-    if (transaction.kind === "sgtm-preview") {
-      traceTransactions[index].eventPositions = (transaction.eventIds || []).map(id => eventPositions.get(id) ?? null);
-    }
+    const positions = positionsByTransaction[index];
+    if (!positions) return;
+    const present = positions.filter(position => position !== null);
+    const rawEvents = present.map(position => state.traceEvents[position]);
+    const displayed = sgtmTraceForOutput(transaction, rawEvents, traceOptions);
+    traceTransactions[index] = { ...displayed.transaction, eventPositions: positions };
+    present.forEach((position, i) => { traceEvents[position] = displayed.events[i]; });
+    sgtmFailureSummaries?.push(sgtmFailureSummaryForOutput(transaction, rawEvents, displayed));
+    sgtmSuppressionSummaries?.push(sgtmSuppressionSummaryForOutput(transaction, rawEvents, displayed));
   });
   // Here transactionId is the recorder's internal trace reference, not an
   // order ID. Only restore references to already-sanitized transaction IDs.
@@ -4838,7 +4876,7 @@ function buildExportData() {
   const browserTraceDiagnostics = traceReferences(state.browserTraceDiagnostics);
   return {
     format: "martech-flight-recorder-session",
-    version: "0.2.2",
+    version: "0.2.3",
     personalDataMasked: state.maskPersonalData,
     secretsMasked: state.maskSecrets,
     preserveLog: state.preserveLog,
@@ -4870,19 +4908,26 @@ function buildExportData() {
   };
 }
 
-function sgtmFailureSummaryForOutput(transaction, events, options = {}) {
-  const displayed = sanitizeOutputValue({ transaction, events }, options);
+function sgtmTraceForOutput(transaction, events, options = {}) {
+  // A tag may copy user_id from Event Data into an unrelated outbound key.
+  // Index aliases once per group for URL strings, not once per outbound.
+  const group = { transaction, events };
+  const linkedValues = events.length && (state.maskPersonalData || state.maskSecrets)
+    ? collectLinkedSensitiveValues(group, state) : undefined;
+  return sanitizeOutputValue(group, { ...options, linkedValues });
+}
+
+function sgtmFailureSummaryForOutput(transaction, events, displayed) {
   return sanitizeOutputValue(buildSgtmFailureSummary(transaction, events, {
     displayTransaction: displayed.transaction,
     displayEvents: displayed.events
-  }), options);
+  }));
 }
 
-function sgtmSuppressionSummaryForOutput(transaction, events, options = {}) {
-  const displayed = sanitizeOutputValue({ transaction, events }, options);
+function sgtmSuppressionSummaryForOutput(transaction, events, displayed = sanitizeOutputValue({ transaction, events })) {
   return sanitizeOutputValue(buildSgtmSuppressionSummary(transaction, events, {
     displayEvents: displayed.events
-  }), options);
+  }));
 }
 
 function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries = [], adobeIngressModels = [], adobeOutcomeModels = [], browserLinkPresentations = [], reportPositions = timelinePlacements(data.events) } = {}) {
@@ -5545,6 +5590,21 @@ function createNetworkContentLoader(entry) {
   return () => pending ??= read().finally(() => { pending = null; });
 }
 
+function fullEdgeIds(content, encoding) {
+  if (typeof content !== "string" || content.length > 1024 * 1024 ||
+      String(encoding || "").toLowerCase() === "base64") return [null];
+  const ids = adobeEdgeRequestIdsFromResponse({ availability: "available", body: content }, { keepInvalid: true });
+  // The same response must veto XDM fallback whether opened before or
+  // after import. [null] is the linker's explicit invalid-evidence marker.
+  return !ids.length && content.length > MAX_RESPONSE_PREVIEW_CHARS ? [null] : ids;
+}
+
+function retainPreviewEdgeIds(response, url, content, encoding) {
+  if (response.truncated && !response.possiblePartial && isAdobeEdgeTransportUrl(url)) {
+    previewEdgeIds.set(response, fullEdgeIds(content, encoding));
+  }
+}
+
 async function loadResponseContent(requestGroupId) {
   const capturedRequest = state.capturedRequests.find(item => item.id === requestGroupId);
   if (!capturedRequest || capturedRequest.pendingHar ||
@@ -5572,6 +5632,8 @@ async function loadResponseContent(requestGroupId) {
     const { content, encoding } = await loader();
     if (generation !== captureGeneration) return;
     setPreview(attachResponseContent(response, content, { encoding }));
+    retainPreviewEdgeIds(response, capturedRequest.request.url, content, encoding);
+    if (display !== response && previewEdgeIds.has(response)) previewEdgeIds.set(display, previewEdgeIds.get(response));
   } catch (error) {
     if (generation !== captureGeneration) return;
     setPreview({
@@ -5619,7 +5681,9 @@ function mergeNetworkPackets(first, second) {
     request.mimeType ||= fallback.request.mimeType;
     if (!response.headers.length && fallback.response.headers.length) {
       const bytes = librarySourceBytes.get(response);
+      const ids = previewEdgeIds.get(response);
       response = { ...response, headers: fallback.response.headers };
+      if (ids) previewEdgeIds.set(response, ids);
       if (bytes != null) librarySourceBytes.set(response, bytes);
     }
   }
@@ -5660,6 +5724,24 @@ function publishNetworkObservations(observation) {
     const merged = other && row.order > other.order
       ? mergeNetworkPackets(other.packet, row.packet)
       : mergeNetworkPackets(row.packet, other?.packet);
+    if (other?.receiving && row.responseSize === other.declaredSize) {
+      // A HAR snapshot can already have HTTP 200 while its body is still
+      // arriving. Prefer the completed timing/loader, preserving any text.
+      const complete = row.packet.capture;
+      merged.capture.request = complete.request;
+      const priorResponse = merged.capture.response;
+      const partial = priorResponse.body && !priorResponse.truncated &&
+        new TextEncoder().encode(priorResponse.body).length < row.responseSize;
+      if (!priorResponse.body || (partial && row.packet.loader)) {
+        merged.capture.response = complete.response;
+        merged.loader = row.packet.loader;
+      } else if (priorResponse !== complete.response) {
+        merged.capture.response = { ...priorResponse, contentSize: complete.response.contentSize,
+          bodySize: complete.response.bodySize, ...(partial ? { truncated: true, possiblePartial: true } : {}) };
+        const ids = previewEdgeIds.get(priorResponse);
+        if (ids && !partial) previewEdgeIds.set(merged.capture.response, ids);
+      }
+    }
     const { capture: source, events: originals, loader, retry } = merged;
     const capture = { ...source, id, ...(unpaired ? { unpairedHar: true } : {}) };
     const events = originals.map(event => ({
@@ -5769,6 +5851,8 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
           ? new TextEncoder().encode(responseContent).length : responseContent.length);
       }
     }
+    retainPreviewEdgeIds(responseCapture, request.url, responseContent ?? inlineResponseContent,
+      responseCapture.encoding);
     const capturedRequest = {
       id: requestGroupId,
       pendingHar: snapshot != null && !Number(response.status) && !(Number(entry.time) > 0),
@@ -5894,10 +5978,28 @@ function loadHistoricalNetworkRequests() {
     chrome.devtools.network.getHAR((harLog) => {
       const entries = generation === captureGeneration ? harLog?.entries || [] : [];
       const snapshot = prepareNetworkSnapshot();
+      // DevTools can retain several documents, even across reloads of the
+      // same URL. A HAR page reference groups rows, but cannot prove which
+      // document is live. Never expose Chrome's raw references in exports.
+      const pageNumbers = new Map();
+      const rememberPage = ref => {
+        if (typeof ref === "string" && ref && !pageNumbers.has(ref))
+          pageNumbers.set(ref, pageNumbers.size + 1);
+      };
+      if (Array.isArray(harLog?.pages)) {
+        for (const page of harLog.pages) rememberPage(page?.id);
+      }
+      for (const entry of entries) rememberPage(entry?.pageref);
+      // Without a reference, even sharing a scope with another missing
+      // reference would let one document's evidence identify the other.
+      let lastPageNumber = pageNumbers.size;
       let failed = 0;
       for (const entry of entries) {
         try {
-          addNetworkEntry(entry, { capturePageId, snapshot });
+          const scope = pageNumbers.size > 1
+            ? `har:${capturePageId}:${pageNumbers.get(entry.pageref) ?? ++lastPageNumber}`
+            : capturePageId;
+          addNetworkEntry(entry, { capturePageId: scope, snapshot });
         } catch {
           failed++;
         }
@@ -6136,13 +6238,7 @@ async function loadAdobeEdgeCorrelationIds(requestGroupId) {
     ) {
       return;
     }
-    const normalizedEncoding = String(encoding || "").toLowerCase();
-    const requestIds = normalizedEncoding === "base64" || content.length > 1024 * 1024
-      ? []
-      : adobeEdgeRequestIdsFromResponse({
-          availability: "available",
-          body: content
-        }, { keepInvalid: true });
+    const requestIds = fullEdgeIds(content, encoding);
     adobeEdgeCorrelationRequestIds.set(requestGroupId, requestIds);
   }).catch(() => {
     if (
@@ -6575,21 +6671,9 @@ elements.exportJsonButton.addEventListener("click", () => {
 });
 
 elements.exportHtmlButton.addEventListener("click", () => {
-  const data = buildExportData();
-  const sgtmFailureSummaries = state.traceTransactions
-    .filter((transaction) => transaction.kind === "sgtm-preview")
-    .map((transaction) => sgtmFailureSummaryForOutput(
-      transaction,
-      sgtmEventsForTransaction(transaction, state.traceEvents),
-      { exportMode: state.maskPersonalData || state.maskSecrets }
-    ));
-  const sgtmSuppressionSummaries = state.traceTransactions
-    .filter((transaction) => transaction.kind === "sgtm-preview")
-    .map((transaction) => sgtmSuppressionSummaryForOutput(
-      transaction,
-      sgtmEventsForTransaction(transaction, state.traceEvents),
-      { exportMode: state.maskPersonalData || state.maskSecrets }
-    ));
+  const sgtmFailureSummaries = [];
+  const sgtmSuppressionSummaries = [];
+  const data = buildExportData({ sgtmFailureSummaries, sgtmSuppressionSummaries });
   const adobeIngressModels = state.traceTransactions
     .filter((transaction) => transaction.kind !== "sgtm-preview")
     .map((transaction) => adobeIngressForOutput(transaction, {
