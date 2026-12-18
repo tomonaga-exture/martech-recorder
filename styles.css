@@ -1210,6 +1210,7 @@ h1 {
   background: rgb(100 169 255 / 7%);
 }
 
+.relation-badge.candidate,
 .relation-badge.downstream {
   color: #ccb0ff;
   border-color: rgb(188 140 255 / 28%);

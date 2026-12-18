@@ -28,6 +28,7 @@
 !/lib/display-json.js
 !/lib/event-linker.js
 !/lib/gtm-caller.js
+!/lib/network-observations.js
 !/lib/page-call.js
 !/lib/panel-connection.js
 !/lib/platforms.js

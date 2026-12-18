@@ -358,28 +358,19 @@
         queueInstanceId: `queue-${queueIdentitySequence}`,
         queueGeneration: 0,
         lastKnownLength: queueLength,
-        lastPushStartIndex: null
+        nextIndex: 0,
+        slots: new WeakMap()
       };
       queueIdentities.set(queue, identity);
     } else if (queueLength != null) {
       const wasTruncated =
         identity.lastKnownLength != null &&
         queueLength < identity.lastKnownLength;
-      const reusesPushIndex =
-        beforePush &&
-        identity.lastPushStartIndex != null &&
-        queueLength <= identity.lastPushStartIndex;
-      if (wasTruncated) {
+      if (wasTruncated || (beforePush && queueLength < identity.nextIndex)) {
         identity.queueGeneration += 1;
-        identity.lastPushStartIndex = null;
-      } else if (reusesPushIndex) {
-        identity.queueGeneration += 1;
+        identity.nextIndex = 0;
       }
       identity.lastKnownLength = queueLength;
-    }
-
-    if (beforePush && queueLength != null) {
-      identity.lastPushStartIndex = queueLength;
     }
 
     return {
@@ -394,6 +385,53 @@
     if (identity && Array.isArray(queue)) {
       identity.lastKnownLength = queue.length;
     }
+  }
+
+  // A GTM dispatcher can shift the oldest entries off the array after push.
+  // Remember the original occurrence, not the item's current array position.
+  // Weak keys don't keep removed payloads alive. Repeated pushes of the
+  // *same object* are separate calls, up to the 100-slot recovery window.
+  function rememberQueueSlot(identity, item, index) {
+    identity.nextIndex = Math.max(identity.nextIndex, index + 1);
+    const slot = `${identity.queueGeneration}:${index}`;
+    if (item && typeof item === "object") {
+      let slots = identity.slots.get(item);
+      if (!slots) identity.slots.set(item, slots = []);
+      slots.push(slot);
+      if (slots.length > 100) slots.shift();
+    }
+    return slot;
+  }
+
+  function snapshotPositions(queue, items) {
+    observeQueueIdentity(queue);
+    const identity = queueIdentities.get(queue);
+    const start = queue.length - items.length;
+    const consumed = new WeakMap();
+    const positions = [];
+    // Match references one-to-one from the end: the retained slice is the
+    // tail of the queue. Never match on mutable payloads or event names.
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      const slots = identity.slots.get(item);
+      if (!slots) continue;
+      const offset = (consumed.get(item) || 0) + 1;
+      consumed.set(item, offset);
+      positions[i] = slots[slots.length - offset];
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (positions[i] || !items[i] || typeof items[i] !== "object") continue;
+      const index = start + i;
+      if (index < identity.nextIndex) {
+        identity.queueGeneration++;
+        identity.nextIndex = 0;
+      }
+      positions[i] = rememberQueueSlot(identity, items[i], index);
+    }
+    const { queueInstanceId, queueGeneration } = identity;
+    const moved = positions.some((slot, i) => slot && slot !== `${queueGeneration}:${start + i}`);
+    return { queueInstanceId, queueGeneration, snapshotStartIndex: start,
+      ...(moved ? { slotIds: positions } : {}) };
   }
 
   function jsonStringEnd(source, start) {
@@ -1281,6 +1319,15 @@
     if (typeof value !== "object") {
       return captureString(String(value), key, capture, budget, path);
     }
+    // gtag('js', new Date()) would otherwise serialize as {}. Read the
+    // intrinsic value rather than invoking a page-defined toJSON method.
+    if (Object.prototype.toString.call(value) === "[object Date]") {
+      try {
+        const time = Date.prototype.getTime.call(value);
+        const date = Number.isFinite(time) ? Date.prototype.toISOString.call(value) : "Invalid Date";
+        return captureString(date, key, capture, budget, path);
+      } catch { /* A non-Date may declare the Date toStringTag. */ }
+    }
     if (seen.has(value)) {
       captureLimit(capture, "circular", path, 0);
       return "[Circular]";
@@ -1540,6 +1587,9 @@
     };
 
     function monitoredPush(...items) {
+      // A vendor may still delegate to our old push after installing its
+      // own. A retired wrapper must not advance the outer observer's slot.
+      if (!registration.enabled || !active) return Reflect.apply(originalPush, this, items);
       const targetQueue =
         this &&
         (typeof this === "object" || typeof this === "function")
@@ -1549,7 +1599,7 @@
         beforePush: true
       });
       let emittedInput = false;
-      if (registration.enabled && !items.every((item) =>
+      if (!items.every((item) =>
         item && typeof item === "object" && internalGoogleRoutingCommands.has(item)
       )) {
         try {
@@ -1576,6 +1626,10 @@
             queueInstanceId: queueIdentity.queueInstanceId,
             queueGeneration: queueIdentity.queueGeneration
           }, caller);
+          if (queueIdentity.queueLength != null) {
+            const identity = queueIdentities.get(targetQueue);
+            items.forEach((item, i) => rememberQueueSlot(identity, item, queueIdentity.queueLength + i));
+          }
           emittedInput = true;
           if (ttForward) {
             pendingTikTokCall.queued = true;
@@ -1625,30 +1679,39 @@
     }
   }
 
-  function wrapQueue(queueName) {
-    let queue;
+  function wrapQueue(queueName, recoverQueueHistory) {
     try {
-      queue = window[queueName];
+      const queue = window[queueName];
+      const previous = wrappedQueues.get(queue);
+      const discovered = recoverQueueHistory && queueName !== "yjDataLayer" &&
+        Array.isArray(queue) && (!queueIdentities.has(queue) ||
+          (previous && queue.push !== previous.monitoredPush));
+      wrapQueueTarget(queueName, queue);
+      if (discovered) {
+        // New queues and replacement dispatchers can receive commands
+        // before our next scan. Existing occurrence IDs prevent replay.
+        const snapshot = snapshotQueue(queueName, queue);
+        if (snapshot.items.length) {
+          emit("page-snapshot", { reason: "queue-discovered", queues: [snapshot] });
+        }
+      }
     } catch {
-      return;
+      // An unsupported queue must not prevent observing the other vendors.
     }
-    wrapQueueTarget(queueName, queue);
   }
 
-  function snapshotQueue(queueName) {
-    const queue = window[queueName];
+  function snapshotQueue(queueName, queue = window[queueName]) {
     if (!Array.isArray(queue)) {
       return null;
     }
-    const queueIdentity = observeQueueIdentity(queue);
     // Keep queue indices stable while omitting Recorder's own read commands.
     const items = queue.slice(-100).map((item) =>
       item && typeof item === "object" && internalGoogleRoutingCommands.has(item) ? null : item
     );
+    const queueIdentity = snapshotPositions(queue, items);
     const snapshot = {
       queueName,
-      queueInstanceId: queueIdentity.queueInstanceId,
-      queueGeneration: queueIdentity.queueGeneration,
+      ...queueIdentity,
       length: queue.length,
       items,
       itemKinds: items.map(captureKind)
@@ -1719,6 +1782,8 @@
       const skip = Math.max(0, firstUnobserved - startIndex);
       snapshot.items = snapshot.items.slice(skip);
       snapshot.itemKinds = snapshot.itemKinds.slice(skip);
+      snapshot.snapshotStartIndex += skip;
+      if (snapshot.slotIds) snapshot.slotIds = snapshot.slotIds.slice(skip);
       if (snapshot.items.length === 0) return;
       emit("page-snapshot", {
         reason: "yahoo-queue-catch-up",
@@ -1733,24 +1798,26 @@
 
   function snapshotMetaQueue(fbqQueue) {
     if (!Array.isArray(fbqQueue)) return null;
-    const queueIdentity = observeQueueIdentity(fbqQueue);
     const items = fbqQueue.slice(-100);
     return {
       queueName: "fbq.queue",
-      queueInstanceId: queueIdentity.queueInstanceId,
-      queueGeneration: queueIdentity.queueGeneration,
+      ...snapshotPositions(fbqQueue, items),
       length: fbqQueue.length,
       items,
       itemKinds: items.map(captureKind)
     };
   }
 
-  function snapshotVendorQueues() {
+  function snapshotVendorQueues(discoveredOnly = false) {
     const snapshots = [];
-    const meta = snapshotMetaQueue(window.fbq?.queue);
-    if (meta) snapshots.push(meta);
+    try {
+      const meta = !discoveredOnly && snapshotMetaQueue(window.fbq?.queue);
+      if (meta) snapshots.push(meta);
+    } catch { /* An inaccessible Meta queue must not hide TikTok. */ }
 
-    if (window.ttq && typeof window.ttq === "object") {
+    let ttq;
+    try { ttq = window.ttq; } catch { return snapshots; }
+    if (ttq && typeof ttq === "object") {
       const calls = [];
       for (const methodName of [
         "_i",
@@ -1761,14 +1828,19 @@
         "identify",
         "instance"
       ]) {
-        const value = window.ttq[methodName];
-        if (Array.isArray(value)) {
-          const queueIdentity = observeQueueIdentity(value);
+        let value;
+        try {
+          value = discoveredOnly
+            ? Object.getOwnPropertyDescriptor(ttq, methodName)?.value
+            : ttq[methodName];
+        } catch { continue; }
+        if (Array.isArray(value) && !(discoveredOnly && queueIdentities.has(value))) {
           const items = value.slice(-50);
+          const positions = snapshotPositions(value, items);
+          if (discoveredOnly && !items.length) continue;
           calls.push({
             methodName,
-            queueInstanceId: queueIdentity.queueInstanceId,
-            queueGeneration: queueIdentity.queueGeneration,
+            ...positions,
             length: value.length,
             items,
             itemKinds: items.map(captureKind)
@@ -1844,7 +1916,8 @@
     if (!active) return;
     try {
       const queue = window.fbq?.queue;
-      const newlySeen = queue !== lastMetaQueue;
+      const previous = wrappedQueues.get(queue);
+      const newlySeen = queue !== lastMetaQueue || (previous && queue.push !== previous.monitoredPush);
       lastMetaQueue = queue;
       wrapQueueTarget("fbq.queue", queue);
       wrapMetaApi();
@@ -2167,8 +2240,8 @@
         : override === null || value === null || (!link && args[1]) ? "unavailable"
         : !value ? "unset"
         : !reg.previous || reg.previous[key] === null ? "present"
-        : reg.previous[key] !== value ? "changed"
-        : reg.called ? "retained" : "present";
+        : reg.previous[key] !== value ? (reg.previousCommandId ? "changed" : "changed-since-attach")
+        : reg.previousCommandId ? "retained" : "present";
     }
     // No DOM trees, callback bodies, visitor objects or SDK internals.
     const observed = args.slice(0, link ? 5 : 2).map((arg, index) => {
@@ -2185,50 +2258,144 @@
       account: typeof account === "string" ? account : "",
       version: typeof version === "string" ? version : "",
       origins,
+      // The panel may have cleared the comparison baseline without reloading.
+      previousCommandId: reg.previousCommandId,
       directPageCaller: aaOwn(evidence, "directPageCaller"),
       // Large eVars can exhaust the metadata budget. Keep the command first.
       variables: aaVariables(s)
     }, evidence);
   }
 
+  // Verify the actual track -> defer -> callback registration in this SDK.
+  // Private names change between builds. Never guess from the version or run
+  // isReadyToTrack() ourselves: it can start consent / identity work.
+  function aaQueuedBuilder(s) {
+    const track = aaOwn(s, "track");
+    if (typeof track !== "function" || track !== aaOwn(s, "t")) return;
+    const source = Function.prototype.toString.call(track).replace(/\s/g, "");
+    if (!source.includes(".isReadyToTrack()?")) return;
+    const path = /:([\w$]+)\.([\w$]+)\(([\w$]+)\):\1\.([\w$]+)\(\3\);?\}$/.exec(source);
+    if (!path) return;
+    const defer = aaOwn(s, path[4]);
+    const builder = aaOwn(s, path[2]);
+    if (typeof defer !== "function" || typeof builder !== "function") return;
+    const registration = Function.prototype.toString.call(defer).replace(/\s/g, "");
+    if (registration.includes(`.callbackWhenReadyToTrack(${path[1]},${path[1]}.${path[2]},[`)) return builder;
+  }
+
+  function aaPreparation(build, reg) {
+    if (build.reentered) return { preparation: "reentered" };
+    if (build.conflict) return { preparation: "conflict" };
+    // If a site locked or replaced the readiness method, the nested-call
+    // guard may have been bypassed. Keep the command but not its attribution.
+    if (reg.readinessGuardRequired &&
+        (!reg.methods.has("isReadyToTrack") ||
+         reg.methods.get("isReadyToTrack").proxy !== aaOwn(reg.owner, "isReadyToTrack"))) {
+      return { preparation: "unsupported" };
+    }
+    if (build.count > 1) return { preparation: "multiple" };
+    if (build.count === 1) return build.hit || { preparation: "invalid" };
+    return { preparation: build.queued ? "no-hit" : "unsupported" };
+  }
+
+  function aaQueue(reg, original, receiver, args) {
+    const build = reg.invocation;
+    const s = reg.owner;
+    const observer = aaObservers.get(s);
+    if (build && observer && args[0] === s) {
+      // A new call can synchronously drain *older* queued work. From this
+      // point only the exact callback below may supply this command's URL.
+      observer.current = null;
+      try {
+        const params = args[2];
+        const snapshot = aaOwn(params, "0");
+        if (!reg.builder || args[1] !== reg.builder || build.queued || build.count || receiver !== s ||
+            !Array.isArray(params) || params.length !== 1 || !snapshot ||
+            aaOwn(snapshot, "registerPreTrackCallback") !== aaOwn(s, "registerPreTrackCallback")) {
+          build.conflict = true;
+        } else {
+          build.queued = true;
+          // Wrap just this registration. Don't modify the snapshot, inspect
+          // its variables or retain it anywhere outside the SDK's own queue.
+          args[1] = new Proxy(reg.builder, {
+            apply(fn, owner, values) {
+              const previous = observer.current;
+              const outer = reg.invocation;
+              const valid = active && aaInstances.get(s) === reg;
+              if (build.finished || owner !== s || values.length !== 1 || values[0] !== snapshot) {
+                build.conflict = true;
+              }
+              observer.current = valid && !build.conflict ? build : null;
+              reg.invocation = null;
+              try {
+                return Reflect.apply(fn, owner, values);
+              } finally {
+                reg.invocation = outer;
+                observer.current = previous;
+                build.finished = true;
+                if (build.posted && valid && active && aaInstances.get(s) === reg) {
+                  try {
+                    emit("appmeasurement-prepared", { commandId: build.id, ...aaPreparation(build, reg) });
+                  } catch { /* Never interfere with the original callback. */ }
+                }
+              }
+            }
+          });
+        }
+      } catch { build.conflict = true; }
+    }
+    return Reflect.apply(original, receiver, args);
+  }
+
   function aaInvoke(reg, method, original, receiver, args, trap) {
     const s = reg.owner;
     const link = method === "tl" || method === "trackLink";
-    let message, observer, skip, pending;
+    const observer = aaObservers.get(s);
+    let message, skip, delegate, pending;
     const build = { count: 0 };
     try {
       // tl delegates to track. The SDK also calls track on ordinary DOM
       // clicks (even when no hit results) and for trackLight.
-      skip = !link && (reg.insideLink || aaOwn(s, "clickObject") || aaOwn(s, "lightProfileID"));
-      if (!skip) message = aaInput(reg, method, args, link, trap);
-      observer = aaObservers.get(s);
+      skip = !link && (aaOwn(s, "clickObject") || aaOwn(s, "lightProfileID"));
+      delegate = !skip && reg.insideLink && method === "track";
+      if (!skip && !delegate) message = aaInput(reg, method, args, link, trap);
       // In 2.27.0, track() may drain older callbackWhenReadyToTrack entries
       // even when the current hit aborts. Read only the known queue; calling
       // isReadyToTrack() would itself start SDK work.
       const queue = aaOwn(s, "version") === "2.27.0" && aaOwn(s, "j");
       pending = Array.isArray(queue) && aaOwn(queue, "length") > 0;
-    } catch {
+    } catch { skip = true; }
+    if (delegate && !skip) {
+      reg.insideLink = false;
       return Reflect.apply(original, receiver, args);
     }
-    if (skip) return Reflect.apply(original, receiver, args);
     const parent = observer?.current;
-    if (observer) observer.current = pending ? null : build;
-    if (link) reg.insideLink++;
+    const outer = reg.invocation;
+    const insideLink = reg.insideLink;
+    build.id = message?.event.id;
+    // An automatic click or trackLight inside a plugin is its own operation.
+    // Don't let its pre-track callback satisfy the surrounding command.
+    reg.invocation = skip ? null : build;
+    if (observer) observer.current = skip || pending ? null : build;
+    reg.insideLink = link;
     try {
       return Reflect.apply(original, receiver, args);
     } finally {
-      if (link) reg.insideLink--;
+      reg.insideLink = insideLink;
+      reg.invocation = outer;
       if (observer) observer.current = parent;
-      try {
-        reg.previous = aaState(s);
-        reg.called = true;
-        if (active && message && aaInstances.get(s) === reg) {
-          // A deferred build, or several URLs flushed together, cannot be
-          // assigned to this invocation. Never manufacture a request.
-          if (build.count === 1 && build.hit) Object.assign(message.event.payload, build.hit);
-          window.postMessage(message, "*");
-        }
-      } catch { /* preserve the original return value or exception */ }
+      if (!skip) {
+        try {
+          reg.previous = aaState(s);
+          reg.previousCommandId = build.id;
+          if (active && message && aaInstances.get(s) === reg) {
+            const waiting = build.queued && !build.finished && !build.conflict && !build.reentered;
+            Object.assign(message.event.payload, waiting ? { preparation: "queued" } : aaPreparation(build, reg));
+            window.postMessage(message, "*");
+            build.posted = true;
+          }
+        } catch { /* preserve the original return value or exception */ }
+      }
     }
   }
 
@@ -2253,9 +2420,26 @@
     let reg = aaInstances.get(s);
     if (!reg) {
       if (aaInstances.size >= 64) return;
-      reg = { owner: s, methods: new Map(), previous: aaState(s), insideLink: 0 };
+      reg = { owner: s, methods: new Map(), previous: aaState(s), insideLink: false };
+      reg.readinessGuardRequired = typeof aaOwn(s, "isReadyToTrack") === "function";
       aaInstances.set(s, reg);
+      try { reg.builder = aaQueuedBuilder(s); } catch { /* Only synchronous matching is available. */ }
     }
+    // Even an unrecognized SDK may drain older hits during a later command.
+    // In that case suppress attribution but forward the callback unchanged.
+    aaWrap(reg, "callbackWhenReadyToTrack", (fn, receiver, args) => aaQueue(reg, fn, receiver, args));
+    // A reference to track saved before monitoring bypasses aaInvoke. The SDK
+    // still checks readiness on entry. A second check in the same invocation
+    // (or any check inside an already resumed callback) makes its scope unsafe.
+    // Observe the SDK's own check only; never request consent or readiness.
+    aaWrap(reg, "isReadyToTrack", (fn, receiver, args) => {
+      const build = aaObservers.get(s)?.current;
+      if (build) {
+        if (build.queued || build.checked) build.reentered = true;
+        build.checked = true;
+      }
+      return Reflect.apply(fn, receiver, args);
+    });
     for (const method of ["t", "tl", "track", "trackLink"]) {
       aaWrap(reg, method, (fn, receiver, args, trap) => aaInvoke(reg, method, fn, receiver, args, trap));
     }
@@ -2295,7 +2479,7 @@
 
   let alloyMonitorAttached = false;
   function attachAlloyMonitor() {
-    if (alloyMonitorAttached || typeof window.alloy !== "function") {
+    if (alloyMonitorAttached || globalType("alloy") !== "function") {
       return;
     }
 
@@ -2348,9 +2532,15 @@
     }
     catchUpYahooQueue({ emitHistory: recoverQueueHistory });
     for (const queueName of knownQueueNames) {
-      wrapQueue(queueName);
+      wrapQueue(queueName, recoverQueueHistory);
     }
     scanMeta(recoverQueueHistory);
+    if (recoverQueueHistory) {
+      try {
+        const queues = snapshotVendorQueues(true);
+        if (queues.length) emit("page-snapshot", { reason: "queue-discovered", queues });
+      } catch { /* Ignore unsupported vendor objects. */ }
+    }
     wrapLineApi();
     scanTikTok();
     scanAppMeasurement();
@@ -2459,6 +2649,7 @@
     googleRoutingProbeTimes.set(destinationId, now);
     const generation = googleRoutingProbeGeneration;
     const settings = {};
+    let serverContainerObservedAt = null;
     const received = new Set();
     const pending = { timer: null };
     let done = false;
@@ -2468,7 +2659,7 @@
       if (pending.timer != null) window.clearTimeout(pending.timer);
       pendingGoogleRoutingProbes.delete(pending);
       if (active && generation === googleRoutingProbeGeneration) {
-        emit("google-routing-setting", { probeToken, destinationId, settings });
+        emit("google-routing-setting", { probeToken, destinationId, settings, serverContainerObservedAt });
       }
     }
     pendingGoogleRoutingProbes.add(pending);
@@ -2477,6 +2668,7 @@
       const callback = (value) => {
         if (done || !active || generation !== googleRoutingProbeGeneration || received.has(key)) return;
         received.add(key);
+        if (key === "server_container_url") serverContainerObservedAt = Date.now();
         settings[key] = typeof value === "string" && value.length <= 8192 ? value : null;
         if (received.size === 2) finish();
       };
@@ -2515,7 +2707,11 @@
       if (scanCount >= 240) {
         stopMetaBootstrapWatch();
         window.clearInterval(scanTimer);
-        scanTimer = null;
+        // Consent prompts and client-side navigation may create a queue
+        // long after load. Keep discovery active, at a lower steady rate.
+        scanTimer = window.setInterval(() => {
+          if (active) scan();
+        }, 1000);
       }
     }, 250);
   }
@@ -2526,11 +2722,19 @@
       : "";
   }
 
+  function globalType(name) {
+    try { return typeof window[name]; } catch { return "unavailable"; }
+  }
+
   function emitSnapshot(reason, captureProbeId = "") {
-    const queues = knownQueueNames
-      .map(snapshotQueue)
-      .filter(Boolean);
-    queues.push(...snapshotVendorQueues());
+    const queues = [];
+    for (const name of knownQueueNames) {
+      try {
+        const snapshot = snapshotQueue(name);
+        if (snapshot) queues.push(snapshot);
+      } catch { /* Isolate inaccessible elements to this queue. */ }
+    }
+    try { queues.push(...snapshotVendorQueues()); } catch { /* Still send the control reply. */ }
 
     emit("page-snapshot", {
       reason,
@@ -2541,11 +2745,11 @@
       readyState: document.readyState,
       queues,
       globals: {
-        gtag: typeof window.gtag,
-        googleTagManager: typeof window.google_tag_manager,
-        fbq: typeof window.fbq,
-        ttq: typeof window.ttq,
-        alloy: typeof window.alloy,
+        gtag: globalType("gtag"),
+        googleTagManager: globalType("google_tag_manager"),
+        fbq: globalType("fbq"),
+        ttq: globalType("ttq"),
+        alloy: globalType("alloy"),
         s: typeof aaOwn(window, "s")
       },
       scripts: Array.from(document.scripts || [])

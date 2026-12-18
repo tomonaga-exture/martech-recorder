@@ -1,4 +1,5 @@
 import {
+  applyAppMeasurementPreparation,
   isAdobeEdgeTransportUrl,
   parseNetworkEntries,
   parsePageEvent,
@@ -6,6 +7,7 @@ import {
   supportedNetworkFamily
 } from "./lib/platforms.js";
 import { correlatePageInputsToNetwork } from "./lib/event-linker.js";
+import { reserveObservation, prepareNetworkSnapshot, networkRequestCounts } from "./lib/network-observations.js";
 import {
   normalizeAssuranceDocument,
   traceEventsForOutput,
@@ -35,6 +37,7 @@ import {
   correlateAssuranceToBrowser
 } from "./lib/assurance-linker.js";
 import {
+  sgtmBodyFormat,
   correlateSgtmToBrowserWithDiagnostics
 } from "./lib/sgtm-linker.js";
 import {
@@ -53,8 +56,8 @@ import {
   extractAdobeSignalSections
 } from "./lib/detail-extractors.js";
 import { formatPageInputCall } from "./lib/page-call.js";
-import { appMeasurementPair } from "./lib/appmeasurement-source.js";
-import { orderedTimelineSections, placementDescription, placementReference, timelinePlacements, reportTimelinePlacements } from "./lib/timeline-order.js";
+import { appMeasurementBeaconKeys, appMeasurementMatch } from "./lib/appmeasurement-source.js";
+import { orderedTimelineSections, placementDescription, placementReference, timelineCommandLink, timelinePlacements, reportTimelinePlacements } from "./lib/timeline-order.js";
 import { gtmCallerPresentation } from "./lib/gtm-caller.js";
 import { buildAdobeCallerIndex, resolveAdobeCaller } from "./lib/adobe-tags-caller.js";
 import { extractRequestCallerEvidence, reconcileRequestCaller, resolveRequestCallerEvidence } from "./lib/request-caller.js";
@@ -70,7 +73,8 @@ import {
   escapeHtml,
   formatTime,
   pageEventFingerprint,
-  parsePostData,
+  inspectJsonBody,
+  inspectRequestBody,
   redactAndInspect,
   sanitizeUrl
 } from "./lib/utils.js";
@@ -102,6 +106,9 @@ const state = {
   capturePageId: 0,
   capturePageStartedAt: 0,
   documentCapturePageIds: new Map(),
+  confirmedPageSession: "",
+  pendingNavigationInputs: null,
+  startupAppMeasurementUpdates: new Map(),
   requestRoutes: new Map(),
   googleRoutingSettings: [],
   maskPersonalData: false,
@@ -147,8 +154,7 @@ const state = {
   matchedHistoricalPageFingerprintCounts: new Map(),
   seenPageOccurrenceIds: new Set(),
   seenLegacyHistoricalFingerprints: new Set(),
-  networkRequestIdsByIdentity: new Map(),
-  networkRequestIdsByBaseIdentity: new Map()
+  networkObservations: new Map()
 };
 let requestSequence = 0;
 let captureGeneration = 0;
@@ -171,7 +177,6 @@ let renderedTraceTransactionId = null;
 const responseContentLoaders = new Map();
 const pendingAdobeLibraryReads = new Map();
 const librarySourceBytes = new WeakMap();
-const networkSourceIds = new Map();
 const adobeEdgeCorrelationRequestIds = new Map();
 const adobeEdgeCorrelationLoads = new Map();
 const networkRequestRevisions = new Map();
@@ -289,13 +294,19 @@ function sanitizeUrlStrings(
   value,
   {
     maskPersonalData = state.maskPersonalData,
-    maskSecrets = state.maskSecrets
+    maskSecrets = state.maskSecrets,
+    relatedBody
   } = {},
   seen = new WeakSet()
 ) {
   if (typeof value === "string") {
+    if (relatedBody && /^\/(?!\/)/.test(value)) {
+      const base = "https://sgtm.invalid";
+      return sanitizeUrl(base + value, { relatedBody, maskPersonalData, maskSecrets }).slice(base.length);
+    }
     return /^https?:\/\//i.test(value)
       ? sanitizeUrl(value, {
+          relatedBody,
           maskPersonalData,
           maskSecrets
         })
@@ -311,6 +322,7 @@ function sanitizeUrlStrings(
   if (Array.isArray(value)) {
     const output = value.map((item) =>
       sanitizeUrlStrings(item, {
+        relatedBody,
         maskPersonalData,
         maskSecrets
       }, seen)
@@ -322,6 +334,8 @@ function sanitizeUrlStrings(
     Object.entries(value).map(([key, child]) => [
       key,
       sanitizeUrlStrings(child, {
+        relatedBody: (key === "url" || key === "headers") && Object.hasOwn(value, "body")
+          ? { body: value.body } : relatedBody,
         maskPersonalData,
         maskSecrets
       }, seen)
@@ -331,12 +345,21 @@ function sanitizeUrlStrings(
   return output;
 }
 
-function sanitizeOutputValue(value, { exportMode = false } = {}) {
+function sanitizeOutputValue(value, { exportMode = false, relatedUrl, relatedBody } = {}) {
+  // Query and body may contain the same secret under different names.
+  // Feed the unmasked keys into alias detection, never into the output.
+  let relatedValues;
+  if (relatedUrl && (state.maskPersonalData || state.maskSecrets)) {
+    try {
+      relatedValues = Array.from(new URL(relatedUrl).searchParams, ([key, item]) => ({ [key]: item }));
+    } catch { /* No query aliases for an invalid URL. */ }
+  }
   return redactAndInspect(sanitizeUrlStrings(value, {
     maskPersonalData: state.maskPersonalData,
     maskSecrets: state.maskSecrets
   }), {
     exportMode,
+    relatedValues: relatedBody == null ? relatedValues : [relatedBody, relatedValues],
     maskPersonalData: state.maskPersonalData,
     maskSecrets: state.maskSecrets,
     truncateCollections: false,
@@ -467,40 +490,35 @@ function addNormalizedEvents(events) {
       continue;
     }
     if (event.stage === "page") {
-      const fingerprint = pageEventFingerprint(event);
       const occurrenceId = event.context?.queueOccurrenceId;
-      if (
-        occurrenceId &&
-        state.seenPageOccurrenceIds.has(occurrenceId)
-      ) {
-        continue;
-      }
-      if (event.context?.historical) {
-        const liveCount =
-          state.seenLivePageFingerprintCounts.get(fingerprint) || 0;
-        const matchedCount =
-          state.matchedHistoricalPageFingerprintCounts.get(fingerprint) || 0;
-        if (matchedCount < liveCount) {
-          state.matchedHistoricalPageFingerprintCounts.set(
-            fingerprint,
-            matchedCount + 1
-          );
-          if (occurrenceId) {
-            state.seenPageOccurrenceIds.add(occurrenceId);
+      if (occurrenceId) {
+        if (state.seenPageOccurrenceIds.has(occurrenceId)) {
+          // The startup buffer can arrive after a snapshot of the same
+          // mutable object. The original arguments at push time win.
+          if (!event.context.historical) {
+            const index = state.rawEvents.findIndex(row => row.context?.historical &&
+              row.context.queueOccurrenceId === occurrenceId);
+            if (index !== -1) {
+              const old = state.rawEvents[index];
+              state.rawEvents[index] = { ...event, id: old.id, capturePageId: old.capturePageId };
+              changed = true;
+            }
           }
           continue;
         }
-        if (occurrenceId) {
-          state.seenPageOccurrenceIds.add(occurrenceId);
-        } else {
-          if (state.seenLegacyHistoricalFingerprints.has(fingerprint)) {
+        state.seenPageOccurrenceIds.add(occurrenceId);
+      } else {
+        // Never use content equality to discard a known queue occurrence.
+        const fingerprint = pageEventFingerprint(event);
+        if (event.context?.historical) {
+          const liveCount = state.seenLivePageFingerprintCounts.get(fingerprint) || 0;
+          const matchedCount = state.matchedHistoricalPageFingerprintCounts.get(fingerprint) || 0;
+          if (matchedCount < liveCount) {
+            state.matchedHistoricalPageFingerprintCounts.set(fingerprint, matchedCount + 1);
             continue;
           }
+          if (state.seenLegacyHistoricalFingerprints.has(fingerprint)) continue;
           state.seenLegacyHistoricalFingerprints.add(fingerprint);
-        }
-      } else {
-        if (occurrenceId) {
-          state.seenPageOccurrenceIds.add(occurrenceId);
         } else {
           state.seenLivePageFingerprintCounts.set(
             fingerprint,
@@ -542,6 +560,20 @@ function ingestRawPageEvent(rawEvent, { capturePageId = state.capturePageId } = 
   if (key && state.seenRawPageEventIds.has(key)) {
     return;
   }
+  if (rawEvent.eventType === "appmeasurement-prepared") {
+    if (applyAppMeasurementPreparation(state.rawEvents, rawEvent, capturePageId) ||
+        (state.pendingNavigationInputs && applyAppMeasurementPreparation(state.pendingNavigationInputs, rawEvent, capturePageId))) {
+      if (key) state.seenRawPageEventIds.add(key);
+      scheduleRecalculate();
+    } else if (key && state.startupAppMeasurementUpdates?.size < 64 &&
+        rawEvent.isTopFrame === true && (rawEvent.frameId ?? 0) === 0 &&
+        documentId && rawEvent.payload?.commandId) {
+      // The live port can beat the startup buffer containing the command.
+      // Retry only during that replay, never invent an input from this result.
+      state.startupAppMeasurementUpdates.set(key, rawEvent);
+    }
+    return;
+  }
   if (key) {
     state.seenRawPageEventIds.add(key);
   }
@@ -550,6 +582,19 @@ function ingestRawPageEvent(rawEvent, { capturePageId = state.capturePageId } = 
     return;
   }
   const events = parsePageEvent(rawEvent).map((event) => ({ ...event, capturePageId }));
+  // Clearing the panel doesn't restart the SDK monitor. Only describe a
+  // comparison when its exact preceding command is still in this recording.
+  const previous = rawEvent.payload?.previousCommandId;
+  if (typeof previous === "string" && previous &&
+      !state.seenRawPageEventIds.has(rawPageEventKey({ sessionId: documentId, id: previous }))) {
+    for (const event of events) {
+      if (event.source !== "appmeasurement") continue;
+      const origins = event.payload.origins;
+      for (const field of ["pageURL", "referrer"]) {
+        if (["changed", "retained"].includes(origins?.[field])) origins[field] = "present";
+      }
+    }
+  }
   invalidateGoogleRoutingSettings(events);
   addNormalizedEvents(events);
 }
@@ -586,7 +631,12 @@ function acceptGoogleRoutingSettings(rawEvent, capturePageId) {
   if (Object.keys(probe.settings).length) {
     probe.observation = {
       capturePageId, destinationId: probe.destinationId, settings: probe.settings,
-      observedAt: Number(rawEvent.timestamp) || Date.now(), requestGroupIds: [...probe.requestGroupIds]
+      documentSessionId: rawEvent.sessionId, isTopFrame: rawEvent.isTopFrame, frameId: rawEvent.frameId,
+      // The other get() may finish much later or time out.
+      observedAt: Number.isFinite(payload.serverContainerObservedAt) &&
+        payload.serverContainerObservedAt >= probe.startedAt && payload.serverContainerObservedAt <= rawEvent.timestamp
+        ? payload.serverContainerObservedAt : null,
+      requestGroupIds: [...probe.requestGroupIds]
     };
     state.googleRoutingSettings.push(probe.observation);
     scheduleRecalculate();
@@ -839,12 +889,14 @@ function renderHeader() {
     ? `${displayedPage.title ? `${displayedPage.title} — ` : ""}${displayedPage.url}`
     : "対象ページを確認しています…";
   elements.eventCount.textContent = state.summary.eventCount;
+  const { physicalRequestCount: requestCount, unpairedHistoryCount: unmatched } =
+    networkRequestCounts(state.capturedRequests, state.networkObservations);
   elements.eventBreakdown.textContent =
-    `ページ内 ${state.summary.pageCount} · HTTP判別 ${state.summary.networkCount} · HTTP Requests ${state.capturedRequests.length} · Downstream ${state.traceTransactions.length}`;
+    `ページ内 ${state.summary.pageCount} · HTTP判別 ${state.summary.networkCount} · HTTP Requests ${unmatched ? "少なくとも " : ""}${requestCount}${unmatched ? "（対応未確定の履歴 " + unmatched + " 行）" : ""} · Downstream ${state.traceTransactions.length}`;
   elements.errorCount.textContent = state.summary.errorCount;
   elements.warningCount.textContent = state.summary.warningCount;
   elements.timelineTabCount.textContent = state.summary.eventCount;
-  elements.requestTabCount.textContent = state.capturedRequests.length;
+  elements.requestTabCount.textContent = unmatched ? requestCount + "以上・未確定 " + unmatched + "行" : requestCount;
   elements.traceTabCount.textContent = state.traceTransactions.length;
   elements.warningTabCount.textContent =
     state.summary.errorCount + state.summary.warningCount + state.summary.infoCount;
@@ -920,6 +972,7 @@ function filteredEvents() {
         caller?.hasCandidate ? caller.label : "",
         observation.label,
         observation.timePrefix,
+        timelineCommandLink(state.validatedEvents, event) ? (event.stage === "page" ? "送信候補" : "命令候補") : "",
         observation.recovered ? timelineTimeLabel(event, position) : "",
         state.timelineOrderMode !== "separate" && ["before-hit", "queue-before-hit", "queue-order"].includes(position?.kind)
           ? "推定位置に表示" : "",
@@ -1122,7 +1175,9 @@ function karteAssetLabel(event) {
 }
 
 function displayedEventName(event) {
-  return String(sanitizeOutputValue(event?.eventName || ""));
+  const id = event?.context?.requestGroupId;
+  const relatedBody = id && state.capturedRequests?.find(r => r.id === id)?.rawBody;
+  return String(sanitizeOutputValue(event?.eventName || "", { relatedBody, relatedUrl: event?.request?.url }));
 }
 
 function eventSecondaryLabel(event) {
@@ -1177,6 +1232,7 @@ function renderTimeline(live = false) {
   const events = filteredEvents();
   const positions = timelinePlacements(state.validatedEvents);
   const relations = new Map();
+  const hasCandidate = event => Boolean(timelineCommandLink(state.validatedEvents, event));
   for (const { pageEventId, networkEventId } of state.pageNetworkLinks) {
     for (const id of [pageEventId, networkEventId]) relations.set(id, (relations.get(id) || 0) + 1);
   }
@@ -1199,6 +1255,7 @@ function renderTimeline(live = false) {
           <span class="event-title-row">
             <span class="event-platform platform-${escapeHtml(event.platform)}">${escapeHtml(event.platformLabel)}</span>
             ${renderRequestRouteBadge(event)}
+            ${event.context?.unpairedHar ? '<span class="event-role role-unclassified">履歴・対応未確定</span>' : ""}
             ${role ? `<span class="event-role role-${escapeHtml(cssToken(role.role))}">${escapeHtml(role.label)}</span>` : ""}
             <span class="event-title">${escapeHtml(displayedEventName(event))}</span>
           </span>
@@ -1206,6 +1263,8 @@ function renderTimeline(live = false) {
             <span class="event-stage stage-${escapeHtml(event.stage)}" title="${escapeHtml(stage.title)}">${escapeHtml(stage.label)}</span>
             ${relationCount > 0
               ? `<span class="relation-badge">↔ ${event.stage === "page" ? "HTTP" : "入力"} ${relationCount}</span>`
+              : hasCandidate(event)
+                ? `<span class="relation-badge candidate">↔ ${event.stage === "page" ? "送信候補" : "命令候補"}</span>`
               : ""}
             <span class="event-secondary">${escapeHtml(eventSecondaryLabel(event))}</span>
           </span>
@@ -1231,7 +1290,9 @@ function renderTimeline(live = false) {
           const route = requestRouteFor(event);
           const pos = positions.get(event);
           add(event.id, [
-            event.warnings.length, highestSeverity(event.warnings), relations.get(event.id),
+            event.warnings.length, highestSeverity(event.warnings), relations.get(event.id), hasCandidate(event),
+            event.request?.status, event.context?.pendingHar, event.context?.unpairedHar,
+            event.context?.historical, event.context?.rawPageEventId,
             route?.confidence, route?.label, route?.evidence, state.timelineOrderMode,
             pos?.kind, pos?.at, pos?.hitAt, state.validatedEvents[pos?.hitIndex]?.id
           ], () => renderRow(event));
@@ -1354,6 +1415,17 @@ function renderLinkEvidence(link) {
       <span>${escapeHtml(evidence.detail || "")}</span>
     </li>
   `).join("");
+}
+
+function renderTimelineCandidate(event, candidate, related) {
+  const sending = event.stage === "page";
+  const name = sending ? displayedEventName(related) : pageCallSummary(related);
+  const key = candidate.discriminator ? "送信先・イベント・識別情報" : "送信先・イベント";
+  const init = candidate.soleInit ? "送信先は、先に観測した唯一の初期化先から推定しています。" : "";
+  return `<section class="detail-section relation-section">
+    <h3>${sending ? "送信候補" : "命令候補"}：${escapeHtml(name)}</h3>
+    <p class="detail-section-description">同じページで${key}が一致する命令と送信が1件ずつあります。${init}命令がこの送信を発生させたと確定したわけではありません。</p>
+  </section>`;
 }
 
 function renderPageNetworkRelation(event, links) {
@@ -1597,7 +1669,7 @@ function requestUrlParts(rawUrl) {
           output[key] = [output[key], value];
         }
         return output;
-      }, {})
+      }, Object.create(null))
     };
   } catch {
     return {
@@ -1609,7 +1681,7 @@ function requestUrlParts(rawUrl) {
 }
 
 function requestBodyFor(group) {
-  if (group.rawBody != null) {
+  if (group.rawBody != null || group.requestBodyIncomplete) {
     return group.rawBody;
   }
   const directBody = group.events.find((event) =>
@@ -1660,7 +1732,7 @@ function requestMeaningSummaries(group) {
       ...summary,
       originLabel: String(sanitizeOutputValue(summary.originLabel)),
       roleLabel: String(sanitizeOutputValue(summary.roleLabel)),
-      eventName: String(sanitizeOutputValue(summary.eventName)),
+      eventName: String(sanitizeOutputValue(summary.eventName, { relatedBody: group.rawBody, relatedUrl: group.request.url })),
       destinationId: event
         ? displayedDestinationId(event)
         : String(sanitizeOutputValue(summary.destinationId)),
@@ -1732,6 +1804,7 @@ function renderRequests() {
   }
   const renderRow = (group) => {
     const displayedUrl = sanitizeUrl(group.request.url, {
+      relatedBody: group.rawBody,
       maskPersonalData: state.maskPersonalData,
       maskSecrets: state.maskSecrets
     });
@@ -1747,7 +1820,7 @@ function renderRequests() {
         <span class="event-time">${escapeHtml(formatTime(group.timestamp))}</span>
         <span class="request-main">
           <span class="request-title-row">
-            <span class="request-method method-${escapeHtml(cssToken(group.request.method))}">${escapeHtml(group.request.method || "GET")}</span>
+            <span class="request-method method-${escapeHtml(cssToken(group.request.method))}">${escapeHtml(group.request.method || "メソッド未取得")}</span>
             <strong class="request-host">${escapeHtml(parts.host || "unknown host")}</strong>
             <code class="request-path">${escapeHtml(parts.path || "/")}</code>
           </span>
@@ -1757,6 +1830,9 @@ function renderRequests() {
                 `<span class="event-platform platform-${escapeHtml(platform)}">${escapeHtml(label)}</span>`
               ).join("")}
               ${renderRequestRouteBadge(group)}
+              ${group.unpairedHar ? '<span class="event-role role-unclassified">履歴・対応未確定</span>' : ""}
+              ${group.parseFailed ? '<span class="event-role role-unclassified">解析失敗</span>' : ""}
+              ${group.requestBodyIncomplete && group.rawBody == null ? '<span class="event-role role-unclassified">Body未取得</span>' : ""}
               ${group.classified
                 ? ""
                 : '<span class="event-role role-unclassified">未分類endpoint</span>'}
@@ -1832,12 +1908,16 @@ function traceTransactionsForRequest(requestGroupId) {
   );
 }
 
+function clientClaimLabel(claimed) {
+  return claimed === true ? "Client claim" : claimed === false ? "Client未claim" : "Clientの記録なし";
+}
+
 function traceStatusChips(transaction) {
   if (transaction.kind === "sgtm-preview") {
     return `
       ${transaction.clientClaimed
         ? '<span class="trace-status-chip sgtm">Client claim</span>'
-        : '<span class="trace-status-chip disabled">Client未claim</span>'}
+        : `<span class="trace-status-chip disabled">${clientClaimLabel(transaction.clientClaimed)}</span>`}
       ${transaction.tagSuccessCount > 0
         ? `<span class="trace-status-chip sgtm">Tag成功 ${transaction.tagSuccessCount}</span>`
         : ""}
@@ -1852,6 +1932,9 @@ function traceStatusChips(transaction) {
         : ""}
       ${transaction.httpFailureCount > 0
         ? `<span class="trace-status-chip error">HTTP非2xx ${transaction.httpFailureCount}</span>`
+        : ""}
+      ${transaction.partialFailureCount > 0
+        ? `<span class="trace-status-chip error">API部分失敗 ${transaction.partialFailureCount}</span>`
         : ""}
       ${transaction.expectedStatusMismatchCount > 0
         ? `<span class="trace-status-chip error">媒体期待status外 ${transaction.expectedStatusMismatchCount}</span>`
@@ -2276,6 +2359,7 @@ function renderSgtmOutboundSummary(outbound, index, total, eventsById, events) {
         <div class="trace-status-row">
           <span class="trace-status-chip ${status.failed ? "error" : status.succeeded ? "processed" : "disabled"}">${escapeHtml(status.label)}</span>
           <span class="trace-status-chip ${status.expectedStatusMatched === false ? "error" : status.expectedStatusMatched === true ? "processed" : "disabled"}">${escapeHtml(status.expectationLabel)}</span>
+          ${outbound.partialFailure ? '<span class="trace-status-chip error">API部分失敗</span>' : ""}
         </div>
       </header>
       <div class="trace-outcome-meta">
@@ -2288,7 +2372,7 @@ function renderSgtmOutboundSummary(outbound, index, total, eventsById, events) {
         ${association.reasonLabel ? `<span>理由 <strong>${escapeHtml(association.reasonLabel)}</strong></span>` : ""}
         ${association.note ? `<small>${escapeHtml(association.note)}</small>` : ""}
       </div>
-      <p class="trace-path-note"><strong>HTTP:</strong> ${escapeHtml(request.method || "GET")} ${escapeHtml(request.url || "—")}</p>
+      <p class="trace-path-note"><strong>HTTP:</strong> ${escapeHtml(request.method || "メソッド未取得")} ${escapeHtml(request.url || "—")}</p>
       ${logicalHits.length > 0
         ? `<div class="trace-field-groups">
             ${logicalHits.map((hit, hitIndex) => `
@@ -2629,10 +2713,10 @@ function renderSgtmFailureSummary(summary, { interactive = true, outboundRequest
           <div class="sgtm-failure-heading">
             <strong>${escapeHtml(item.kind === "tag" && item.tagPosition == null ? item.title : item.tagName || item.title || "失敗した処理")}</strong>
             <span class="trace-status-row">
-              <span class="trace-status-chip error">${item.kind === "tag" ? "Tag実行失敗" : item.httpFailure ? "HTTP非2xx" : "媒体期待status外"}</span>
+              <span class="trace-status-chip error">${item.kind === "tag" ? "Tag実行失敗" : item.httpFailure ? "HTTP非2xx" : item.kind === "partial-failure" ? "API部分失敗" : "媒体期待status外"}</span>
               ${item.kind === "tag" && item.httpFailure ? '<span class="trace-status-chip error">HTTP非2xx</span>' : ""}
               ${item.expectedStatusMismatch && item.kind !== "expected-status" ? '<span class="trace-status-chip error">媒体期待status外</span>' : ""}
-              ${(item.responseErrors || []).some((error) => error.kind === "partial-failure") ? '<span class="trace-status-chip error">API部分失敗</span>' : ""}
+              ${item.kind !== "partial-failure" && (item.responseErrors || []).some((error) => error.kind === "partial-failure") ? '<span class="trace-status-chip error">API部分失敗</span>' : ""}
             </span>
           </div>
           <div class="sgtm-failure-meta">
@@ -2744,7 +2828,7 @@ function renderSgtmEventProcessing(event, index, total, inboundRequest, links, o
           <h4>${escapeHtml(event.eventName || event.name || "event")}</h4>
         </div>
         <div class="trace-status-row">
-          <span class="trace-status-chip ${client.claimed ? "sgtm" : "disabled"}">${client.claimed ? "Client claim" : "Client未claim"}</span>
+          <span class="trace-status-chip ${client.claimed ? "sgtm" : "disabled"}">${clientClaimLabel(client.claimed)}</span>
           <span class="trace-status-chip disabled">Tag ${tags.length}</span>
           <span class="trace-status-chip disabled">対応する出口HTTP ${links.confirmed.length}本</span>
         </div>
@@ -2876,7 +2960,7 @@ function renderSgtmTraceDetail(transaction) {
         <div class="trace-observation-marker" aria-hidden="true"></div>
         <div class="trace-observation-content">
           <header><span class="trace-stage-label">sGTM受信</span><span class="trace-service service-edge">Server Container</span><span class="trace-data-source source-http">実HTTP・sGTM Preview観測</span></header>
-          <strong>${escapeHtml(inboundRequest.method || "GET")} ${escapeHtml(inboundRequest.url || "—")}</strong>
+          <strong>${escapeHtml(inboundRequest.method || "メソッド未取得")} ${escapeHtml(inboundRequest.url || "—")}</strong>
           <p class="trace-stage-description">ブラウザGoogle tag等からtagging serverへ到着したRequestです。GA4 backendから転送されたRequestではありません。</p>
           ${browserLink
             ? `<p class="detail-section-description">${escapeHtml(browserLink.evidence?.[0]?.detail || "ブラウザRequestとsGTM受信Requestが一致しました。")} 比較値そのものはrelationへ保存しません。</p>
@@ -3141,7 +3225,7 @@ function renderTraces() {
     ));
     const sgtmEventCount = transaction.eventCount ||
       transaction.eventIds?.length || 0;
-    const sgtmEventLabel = transaction.eventName || "event";
+    const sgtmEventLabel = isSgtm ? sanitizeOutputValue(transaction.eventName || "event", { relatedBody: transaction }) : "";
     const sgtmMoreLabel = sgtmEventCount > 1
       ? ` +${sgtmEventCount - 1}`
       : "";
@@ -3218,7 +3302,11 @@ function formatByteSize(value) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function displayedResponseHeaderValue(name, value) {
+function responseMaskContext(group) {
+  return { relatedUrl: group?.request?.url, relatedBody: group?.rawBody };
+}
+
+function displayedResponseHeaderValue(name, value, group) {
   const resolved = resolveResponseHeaderValue(name, value, {
     maskPersonalData: state.maskPersonalData,
     maskSecrets: state.maskSecrets
@@ -3228,11 +3316,11 @@ function displayedResponseHeaderValue(name, value) {
   }
   const keyedValue = Object.create(null);
   keyedValue[String(name || "header")] = resolved.value;
-  const displayed = sanitizeOutputValue(keyedValue);
+  const displayed = sanitizeOutputValue(keyedValue, responseMaskContext(group));
   return String(displayed?.[String(name || "header")] ?? "");
 }
 
-function renderResponseHeaders(response) {
+function renderResponseHeaders(response, group) {
   const headers = Array.isArray(response?.headers)
     ? response.headers
     : [];
@@ -3245,7 +3333,7 @@ function renderResponseHeaders(response) {
         <div>
           <dt><code>${escapeHtml(header.name)}</code></dt>
           <dd><code>${escapeHtml(
-            displayedResponseHeaderValue(header.name, header.value)
+            displayedResponseHeaderValue(header.name, header.value, group)
           )}</code></dd>
         </div>
       `).join("")}
@@ -3253,7 +3341,7 @@ function renderResponseHeaders(response) {
   `;
 }
 
-function responseForOutput(response) {
+function responseForOutput(response, group) {
   if (!response) {
     return null;
   }
@@ -3261,10 +3349,11 @@ function responseForOutput(response) {
     ...response,
     headers: (response.headers || []).map((header) => ({
       name: String(header.name || ""),
-      value: displayedResponseHeaderValue(header.name, header.value)
+      value: displayedResponseHeaderValue(header.name, header.value, group)
     })),
     body: typeof response.body === "string"
       ? sanitizeOutputValue(response.body, {
+          ...responseMaskContext(group),
           exportMode: state.maskPersonalData || state.maskSecrets
         })
       : null,
@@ -3274,7 +3363,7 @@ function responseForOutput(response) {
   };
 }
 
-function displayedResponseBody(response) {
+function displayedResponseBody(response, group) {
   const body = response?.body;
   if (typeof body !== "string") {
     return null;
@@ -3284,16 +3373,14 @@ function displayedResponseBody(response) {
     /(?:^|[+/])json$/i.test(response.mimeType || "") ||
     /^[\[{]/.test(trimmed)
   ) {
-    try {
-      return JSON.stringify(sanitizeOutputValue(JSON.parse(body)), null, 2);
-    } catch {
-      // JSONらしい本文でも壊れていれば、欠落させず生テキストとして表示する。
-    }
+    const json = inspectJsonBody(body);
+    // Keep the source of duplicate keys and oversized numbers intact.
+    if (json && !json.incomplete) return JSON.stringify(sanitizeOutputValue(json.body, responseMaskContext(group)), null, 2);
   }
-  return String(sanitizeOutputValue(body));
+  return String(sanitizeOutputValue(body, responseMaskContext(group)));
 }
 
-function renderResponseBody(response) {
+function renderResponseBody(response, group) {
   const availability = response?.availability || "unavailable";
   if (availability === "loading" || availability === "not-loaded") {
     return '<p class="muted response-loading">Response bodyを取得しています…</p>';
@@ -3315,9 +3402,11 @@ function renderResponseBody(response) {
   if (availability !== "available") {
     return '<p class="muted">Response bodyはChromeから取得できませんでした。</p>';
   }
-  const body = displayedResponseBody(response);
+  const body = displayedResponseBody(response, group);
   return `
-    ${response.truncated
+    ${response.possiblePartial
+      ? `<p class="response-preview-note">記録サイズより短い本文です。取得できた先頭 ${response.capturedChars.toLocaleString()} 文字を表示します。全文はNetworkで確認してください。</p>`
+      : response.truncated
       ? `<p class="response-preview-note">先頭 ${response.capturedChars.toLocaleString()} 文字を表示しています（全 ${response.originalChars.toLocaleString()} 文字）。全文はChrome DevToolsのNetworkで確認してください。</p>`
       : ""}
     <pre class="code-block response-body-block">${escapeHtml(body || "")}</pre>
@@ -3409,7 +3498,8 @@ function isAppMeasurementBeacon(event) {
 // argument is separate from the value of s immediately before the call.
 function appMeasurementValues(payload) {
   const descriptions = {
-    changed: "前回の観測後に変化（設定元不明）",
+    "changed-since-attach": "監視開始時と異なる値（設定元不明）",
+    changed: "前回の命令処理直後と異なる値（設定元不明）",
     retained: "前回の処理直後と同じ値"
   };
   const rows = ["pageURL", "referrer"].map(key => {
@@ -3434,12 +3524,12 @@ function renderAppMeasurementSource(event, report = false) {
   if (!input && !beacon) return "";
   if (report) return input
     ? `<details><summary>命令時のページURL・参照元</summary>${appMeasurementValues(event.payload)}</details>` : "";
-  const pair = appMeasurementPair(event, state.validatedEvents);
+  const { pair, reason } = appMeasurementMatch(event, state.validatedEvents);
   if (beacon) {
     const page = pair?.page;
     if (!page) {
       return `<section class="detail-section appmeasurement-source">
-        <p class="detail-section-description">対応する命令を特定できません。送信値はこのBeaconのQuery／Bodyで確認できます。</p>
+        <p class="detail-section-description">対応する命令を特定できません。${escapeHtml(reason)} 送信値はこのBeaconのQuery／Bodyで確認できます。</p>
       </section>`;
     }
     const caller = gtmCallerPresentation(page);
@@ -3454,11 +3544,13 @@ function renderAppMeasurementSource(event, report = false) {
   return `<section class="detail-section appmeasurement-source">
     <h3>ページURL・参照元</h3>
     ${appMeasurementValues(sanitizeOutputValue(event.payload))}
-    ${pair ? `<button type="button" class="button button-ghost button-compact" data-open-aa-beacon="${escapeHtml(pair.beacon.id)}">解析タイムラインで対応するBeaconを見る →</button>` : ""}
+    ${pair
+      ? `<button type="button" class="button button-ghost button-compact" data-open-aa-beacon="${escapeHtml(pair.beacon.id)}">解析タイムラインで対応するBeaconを見る →</button>`
+      : `<p class="detail-section-description"><strong>対応するBeacon：未特定</strong>　${escapeHtml(reason)}</p>`}
   </section>`;
 }
 
-function renderTimelinePayload(event, displayedPayload, displayedPageInputCall) {
+function renderTimelinePayload(event, displayedPayload, displayedPageInputCall, relatedBody) {
   const isPage = event.stage === "page";
   const aaInput = isPage && event.source === "appmeasurement";
   const title = aaInput ? "命令時の引数・変数" : isPage ? "ページ内入力の項目"
@@ -3470,6 +3562,7 @@ function renderTimelinePayload(event, displayedPayload, displayedPageInputCall) 
         payload: displayedPayload,
         request: event.request ? {
           url: sanitizeUrl(event.request.url, {
+            relatedBody,
             maskPersonalData: state.maskPersonalData,
             maskSecrets: state.maskSecrets
           })
@@ -3480,6 +3573,9 @@ function renderTimelinePayload(event, displayedPayload, displayedPageInputCall) 
   return `
     <section class="detail-section timeline-payload-section">
       <h3>${title} — ${valueVisibilitySummary()}</h3>
+      ${event.context?.requestBodyNote ? `<p class="response-preview-note">${escapeHtml(event.context.requestBodyNote)}</p>` : ""}
+      ${event.platform === "ga4" && event.context?.requestEventCount > 1
+        ? `<p class="detail-section-description">同じHTTP内のイベント ${event.context.requestEventIndex + 1} / ${event.context.requestEventCount}。Queryは共通、Bodyは選択したイベントの行です。</p>` : ""}
       <div class="request-response-tabs" role="tablist" aria-label="解析項目の表示">
         ${[["organized", "整理表示"], ["payload", "解析Payload"]].map(([mode, label]) => `
           <button type="button" role="tab" class="request-response-tab ${state.timelineContentMode === mode ? "active" : ""}"
@@ -3501,7 +3597,8 @@ function renderTimelinePayload(event, displayedPayload, displayedPageInputCall) 
   `;
 }
 
-function renderRequestBodyFields(body) {
+function renderRequestBodyFields(body, incomplete) {
+  if (body == null && incomplete) return '<p class="muted">Request Bodyは未取得です。</p>';
   if (body == null) return '<p class="muted">Request bodyはありません。</p>';
   const fields = flattenRequestFields(body);
   return `
@@ -3521,11 +3618,14 @@ function renderRequestPane(displayedUrl, parts, displayedBody, group) {
   const tabs = [
     ["organized", "整理表示"],
     ["query", `Query ${queryCount ? `(${queryCount})` : "なし"}`],
-    ["body", `Body${hasBody ? "" : " なし"}`]
+    ["body", hasBody ? "Body" : group.requestBodyIncomplete ? "Body 未取得" : "Body なし"]
   ];
   return `
     <section class="detail-section">
       <h3>Request URL</h3>
+      ${group.unpairedHar ? '<p class="response-preview-note">履歴と完了通知の対応が不明です。この履歴は別の観測として保持し、独立した送信とは断定しません。</p>' : ""}
+      ${group.parseFailed ? '<p class="response-preview-note">媒体の解析に失敗しました。取得できたHTTP情報を表示します。</p>' : ""}
+      ${group.requestBodyNote ? `<p class="response-preview-note">${escapeHtml(group.requestBodyNote)}</p>` : ""}
       <pre class="code-block request-url-block">${escapeHtml(displayedUrl)}</pre>
     </section>
 
@@ -3539,13 +3639,16 @@ function renderRequestPane(displayedUrl, parts, displayedBody, group) {
       ${state.requestContentMode === "query"
         ? renderQueryParameters(displayedQuery)
         : state.requestContentMode === "body"
-          ? renderRequestBodyFields(displayedBody)
+          ? renderRequestBodyFields(displayedBody, group.requestBodyIncomplete)
           : renderOrganizedRequest(displayedQuery, displayedBody, group)}
     </section>
   `;
 }
 
 function renderResponsePane(group) {
+  if (group.pendingHar) {
+    return '<p class="muted">完了前の通信履歴です。Response本文の有無はまだ判断できません。</p>';
+  }
   const response = group.response || {};
   const size = response.bodySize || response.contentSize || 0;
   const statusText = String(sanitizeOutputValue(response.statusText || ""));
@@ -3567,12 +3670,12 @@ function renderResponsePane(group) {
 
     <section class="detail-section">
       <h3>Response headers — ${valueVisibilitySummary()}</h3>
-      ${renderResponseHeaders(response)}
+      ${renderResponseHeaders(response, group)}
     </section>
 
     <section class="detail-section">
       <h3>Response body — ${valueVisibilitySummary()}</h3>
-      ${renderResponseBody(response)}
+      ${renderResponseBody(response, group)}
     </section>
   `;
 }
@@ -3600,6 +3703,23 @@ function renderRequestInitiator(group) {
 }
 
 function renderRequestDetail(requests) {
+  try {
+    drawRequestDetail(requests);
+  } catch (error) {
+    detailRenderFailed(elements.requestDetail, elements.requestDetailEmpty, error);
+  }
+}
+
+function detailRenderFailed(detail, placeholder, error) {
+  // Never leave a previous record visible under a new selection.
+  placeholder.classList.add("hidden");
+  detail.classList.remove("hidden");
+  delete detail.dataset.navigationId;
+  detail.textContent = "この行の詳細を表示できませんでした。保存したJSONとChromeのNetworkで元の記録を確認してください。";
+  console.error("Recorder detail render failed", error?.name || "Error");
+}
+
+function drawRequestDetail(requests) {
   if (state.activeTab !== "requests") return;
   const group = (requests || filteredRequests()).find((item) =>
     item.id === state.selectedRequestGroupId
@@ -3612,6 +3732,7 @@ function renderRequestDetail(requests) {
   }
 
   const displayedUrl = sanitizeUrl(group.request.url, {
+    relatedBody: group.rawBody,
     maskPersonalData: state.maskPersonalData,
     maskSecrets: state.maskSecrets
   });
@@ -3619,7 +3740,7 @@ function renderRequestDetail(requests) {
   const body = requestBodyFor(group);
   const displayedBody = body == null
     ? null
-    : sanitizeOutputValue(body);
+    : sanitizeOutputValue(body, { relatedUrl: group.request.url });
   const platforms = requestPlatforms(group);
   const meanings = requestMeaningSummaries(group);
   const relatedPageInputs = pageInputLinksForRequest(group.id);
@@ -3642,7 +3763,7 @@ function renderRequestDetail(requests) {
         <span class="detail-time">${escapeHtml(formatTime(group.timestamp))}</span>
       </div>
       <h2 class="request-detail-title">
-        <span class="request-method method-${escapeHtml(cssToken(group.request.method))}">${escapeHtml(group.request.method || "GET")}</span>
+        <span class="request-method method-${escapeHtml(cssToken(group.request.method))}">${escapeHtml(group.request.method || "メソッド未取得")}</span>
         <span>${escapeHtml(parts.host || "unknown host")}</span>
       </h2>
       <p class="detail-subtitle">${escapeHtml(parts.path || "/")}</p>
@@ -3807,13 +3928,15 @@ function renderRequestDetail(requests) {
         ? "response"
         : "request";
       renderRequestDetail();
-      if (state.requestDetailMode === "response") {
-        loadResponseContent(group.id);
-      }
     });
   }
   bindFieldGroups(elements.requestDetail);
   restoreDetailView(elements.requestDetail, view);
+  // A pending HAR entry may complete while this pane remains open.
+  if (state.requestDetailMode === "response" && !group.pendingHar &&
+      group.response?.availability === "not-loaded") {
+    void loadResponseContent(group.id);
+  }
 }
 
 function renderCaptureTruncationNotice(event) {
@@ -3849,6 +3972,14 @@ function renderInputCallPath(event, report = false) {
 }
 
 function renderDetail() {
+  try {
+    drawEventDetail();
+  } catch (error) {
+    detailRenderFailed(elements.eventDetail, elements.detailEmpty, error);
+  }
+}
+
+function drawEventDetail() {
   if (state.activeTab !== "timeline") return;
   const visibleEventIds = new Set(filteredEvents().map((item) => item.id));
   if (
@@ -3902,6 +4033,7 @@ function renderDetail() {
       <section class="detail-section">
         <h3>HTTP Request</h3>
         <pre class="code-block">${escapeHtml(`${event.request.method} ${sanitizeUrl(event.request.url, {
+          relatedBody: linkedRequest?.rawBody,
           maskPersonalData: state.maskPersonalData,
           maskSecrets: state.maskSecrets
         })}\nHTTP ${event.request.status || "unknown"} · ${Math.round(event.request.duration)}ms`)}</pre>
@@ -3917,7 +4049,7 @@ function renderDetail() {
             ? "現在は<code>alloy('sendEvent')</code>のXDM／DATAとEdge logical eventが十分に一致した場合だけ、上の「ページ入力 ↔ HTTP」に表示します。"
             : event.source === "appmeasurement"
               ? "Beacon側に、一意に照合できた命令だけを表示します。<code>s</code>は説明用の変数名です。引数と変数は主要な項目のみ記録し、DOM要素・関数の中身は省略します。"
-              : "この媒体の入力とHTTPは個別に記録します。"
+              : "送信命令と送信先・イベントが一意に合う場合は、解析タイムライン内の「送信候補」へ移動できます。データ層への入力や初期化だけではリンクしません。"
         }</p>
       </section>
     `
@@ -3925,7 +4057,11 @@ function renderDetail() {
   const relatedInputs = pageNetworkLinksForEvent(event).map(link => ({
     link, relatedEvent: eventForLink(link, event.stage === "page" ? "network" : "page")
   })).filter(item => item.relatedEvent);
-  const pageNetworkRelation = renderPageNetworkRelation(event, relatedInputs);
+  const candidate = timelineCommandLink(state.validatedEvents, event);
+  const counterpart = candidate && eventForLink(candidate, event.stage === "page" ? "network" : "page");
+  const pageNetworkRelation = counterpart
+    ? renderTimelineCandidate(event, candidate, counterpart)
+    : renderPageNetworkRelation(event, relatedInputs);
   const googleConfigExplanation =
     event.stage === "page" &&
     event.eventName === "config" &&
@@ -3937,7 +4073,9 @@ function renderDetail() {
         </section>
       `
       : "";
-  const displayedPayload = sanitizeOutputValue(event.payload);
+  const displayedPayload = sanitizeOutputValue(event.payload, {
+    relatedBody: linkedRequest?.rawBody, relatedUrl: event.request?.url
+  });
   // The pre-track callback runs later; don't present it as part of the call.
   if (event.source === "appmeasurement") delete displayedPayload.prepared;
   const pageInputCall = event.context?.pageInputCall;
@@ -4141,7 +4279,7 @@ function renderDetail() {
     ${renderAppMeasurementSource(event)}
     ${renderRequestRouteDetail(event)}
     ${pageNetworkRelation}
-    ${renderTimelinePayload(event, displayedPayload, displayedPageInputCall)}
+    ${renderTimelinePayload(event, displayedPayload, displayedPageInputCall, linkedRequest?.rawBody)}
     ${adobeAnalysis}
     <section class="detail-section">
       <h3>Findings</h3>
@@ -4174,6 +4312,12 @@ function renderDetail() {
     openKnowledgeRule(openKnowledgeButton.dataset.openKnowledge);
   });
   const destinations = [];
+  if (counterpart) {
+    destinations.push({
+      label: event.stage === "page" ? "解析タイムラインで送信候補を見る" : "解析タイムラインで命令候補を見る",
+      targets: [counterpart], open: revealTimelineEvent
+    });
+  }
   if (linkedRequest) {
     destinations.push(
       { label: "元のHTTPをRequestsで見る", targets: [linkedRequest], open: revealRequestGroup },
@@ -4447,7 +4591,7 @@ function switchTab(tabName) {
   renderActiveTab();
 }
 
-function clearSession({ notify = true } = {}) {
+function clearSession({ notify = true, navigation = false } = {}) {
   captureGeneration += 1;
   resetRenderedRecords();
   resetWebGtmPreview();
@@ -4478,15 +4622,17 @@ function clearSession({ notify = true } = {}) {
   elements.platformFilter.value = "all";
   elements.traceSearchInput.value = "";
   state.seenRawPageEventIds.clear();
+  state.pendingNavigationInputs = null;
+  state.startupAppMeasurementUpdates = null;
   state.seenLivePageFingerprintCounts.clear();
   state.matchedHistoricalPageFingerprintCounts.clear();
-  state.seenPageOccurrenceIds.clear();
+  // Manual clear doesn't remove commands from the site's queues. Keep only
+  // slot identities so resume/load cannot revive cleared calls or link them.
+  if (navigation) state.seenPageOccurrenceIds.clear();
   state.seenLegacyHistoricalFingerprints.clear();
-  state.networkRequestIdsByIdentity.clear();
-  state.networkRequestIdsByBaseIdentity.clear();
+  state.networkObservations.clear();
   responseContentLoaders.clear();
   pendingAdobeLibraryReads.clear();
-  networkSourceIds.clear();
   adobeEdgeCorrelationGeneration += 1;
   adobeEdgeCorrelationRequestIds.clear();
   adobeEdgeCorrelationLoads.clear();
@@ -4525,10 +4671,13 @@ function acceptPageCaptureHeartbeat(rawEvent) {
   if (!pageCaptureProbeId || rawEvent?.eventType !== "page-snapshot" ||
       rawEvent.payload?.captureProbeId !== pageCaptureProbeId ||
       typeof rawEvent.sessionId !== "string" || !rawEvent.sessionId) return;
+  const previousScope = state.documentCapturePageIds.get(rawEvent.sessionId);
   state.documentCapturePageIds.set(rawEvent.sessionId, state.capturePageId);
+  const firstReply = pageCaptureConfirmedProbeId !== pageCaptureProbeId;
   pageCaptureConfirmedProbeId = pageCaptureProbeId;
   window.clearTimeout(pageCaptureWatchdog);
   setPageCaptureStatus("connected");
+  return { previousScope, firstReply };
 }
 
 async function setRecording(active) {
@@ -4567,13 +4716,16 @@ function buildExportData() {
   const warningsById = new Map(
     warnings.map((warning) => [warning.id, warning])
   );
+  const bodyByGroup = new Map(state.capturedRequests.map(r => [r.id, r.rawBody]));
   const events = state.validatedEvents.map((event) => {
     const {
       warnings: eventWarnings,
       ...eventData
     } = event;
     const { adobeCallerAssetKey, adobeCallerKeys, appMeasurementHitKey, ...exportContext } = event.context || {};
+    const relatedBody = bodyByGroup.get(event.context?.requestGroupId);
     const exportPayload = sanitizeOutputValue(event.payload, {
+      relatedBody, relatedUrl: event.request?.url,
       exportMode: state.maskPersonalData || state.maskSecrets
     });
     if (event.source === "appmeasurement" && exportContext.pageInputCall) {
@@ -4593,6 +4745,7 @@ function buildExportData() {
         ? {
             ...event.request,
             url: sanitizeUrl(event.request.url, {
+              relatedBody,
               maskPersonalData: state.maskPersonalData,
               maskSecrets: state.maskSecrets
             })
@@ -4608,6 +4761,7 @@ function buildExportData() {
         warningsById.get(warning.id) || warningForOutput(warning)
       )
     }, {
+      relatedBody, relatedUrl: event.request?.url,
       exportMode: state.maskPersonalData || state.maskSecrets
     });
   });
@@ -4619,18 +4773,27 @@ function buildExportData() {
       request: {
         ...group.request,
         url: sanitizeUrl(group.request.url, {
+          relatedBody: group.rawBody,
           maskPersonalData: state.maskPersonalData,
           maskSecrets: state.maskSecrets
         })
       },
       body: group.rawBody,
-      response: responseForOutput(group.response),
+      requestBodyFormat: group.requestBodyFormat,
+      ...(group.requestBodyNote ? { requestBodyNote: group.requestBodyNote } : {}),
+      ...(group.requestBodyIncomplete ? { requestBodyIncomplete: true } : {}),
+      ...(group.unpairedHar ? { unpairedHar: true } : {}),
+      ...(group.pendingHar ? { pendingHar: true } : {}),
+      ...(group.parseFailed ? { parseFailed: true } : {}),
+      response: responseForOutput(group.pendingHar && group.response && group.response.body == null
+        ? { ...group.response, availability: "pending" } : group.response, group),
       family: group.family,
       classified: group.classified,
       requestRoute: requestRouteFor(group) || null,
       initiatorPath: requestInitiatorFor(group),
       derivedEventIds: group.events.map((event) => event.id)
     }, {
+      relatedUrl: group.request.url,
       exportMode: state.maskPersonalData || state.maskSecrets
     })
   );
@@ -4659,17 +4822,23 @@ function buildExportData() {
       traceTransactions[index].eventPositions = (transaction.eventIds || []).map(id => eventPositions.get(id) ?? null);
     }
   });
-  const browserTraceLinks = sanitizeOutputValue(
-    structuredClone(state.browserTraceLinks),
-    { exportMode: state.maskPersonalData || state.maskSecrets }
-  );
-  const browserTraceDiagnostics = sanitizeOutputValue(
-    structuredClone(state.browserTraceDiagnostics),
-    { exportMode: state.maskPersonalData || state.maskSecrets }
-  );
+  // Here transactionId is the recorder's internal trace reference, not an
+  // order ID. Only restore references to already-sanitized transaction IDs.
+  const traceKeys = new Map(state.traceTransactions.map((trace, i) => [trace.id, traceTransactions[i].id]));
+  const traceReferences = (rows = []) => {
+    const safe = sanitizeOutputValue(structuredClone(rows), {
+      exportMode: state.maskPersonalData || state.maskSecrets
+    });
+    rows.forEach((row, i) => {
+      if (traceKeys.has(row.transactionId)) safe[i].transactionId = traceKeys.get(row.transactionId);
+    });
+    return safe;
+  };
+  const browserTraceLinks = traceReferences(state.browserTraceLinks);
+  const browserTraceDiagnostics = traceReferences(state.browserTraceDiagnostics);
   return {
     format: "martech-flight-recorder-session",
-    version: "0.2.1",
+    version: "0.2.2",
     personalDataMasked: state.maskPersonalData,
     secretsMasked: state.maskSecrets,
     preserveLog: state.preserveLog,
@@ -4683,7 +4852,7 @@ function buildExportData() {
     }),
     summary: {
       ...structuredClone(state.summary),
-      physicalRequestCount: requests.length,
+      ...networkRequestCounts(requests, state.networkObservations),
       downstreamTransactionCount: traceTransactions.length,
       externalTraceEventCount: traceEvents.length
     },
@@ -4810,7 +4979,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
             <h4 class="sgtm-outbound-platform">${escapeHtml(platformLabel)}</h4>
             <p class="sgtm-outbound-tag"><span>発火タグ</span><strong>${escapeHtml(tagName)}</strong></p>
           </div>
-          <span class="sgtm-http-status">${escapeHtml(httpResult)}</span>
+          <span class="sgtm-http-status">${escapeHtml(httpResult)}${outbound.partialFailure ? " · API部分失敗" : ""}</span>
         </div>
         <p class="sgtm-outbound-meta">
           ${tag.type ? `タグ種別 <strong>${escapeHtml(tag.type)}</strong> · ` : ""}
@@ -4822,7 +4991,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
           ${association.reasonLabel ? `<span>理由 <strong>${escapeHtml(association.reasonLabel)}</strong></span>` : ""}
           ${association.note ? `<small>${escapeHtml(association.note)}</small>` : ""}
         </div>
-        <p class="sgtm-outbound-url"><strong>HTTP:</strong> ${escapeHtml(request.method || "GET")} ${escapeHtml(request.url || "—")}</p>
+        <p class="sgtm-outbound-url"><strong>HTTP:</strong> ${escapeHtml(request.method || "メソッド未取得")} ${escapeHtml(request.url || "—")}</p>
         <div class="sgtm-hit-list">${hitCards}</div>
         <details class="sgtm-payload-details">
           <summary>Query／Header／Body／Response JSON</summary>
@@ -4888,7 +5057,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
       const isSgtm = transaction.kind === "sgtm-preview";
       const statuses = (isSgtm
         ? [
-            transaction.clientClaimed ? "Client claim" : "Client未claim",
+            clientClaimLabel(transaction.clientClaimed),
             transaction.tagSuccessCount > 0
               ? `Tag成功 ${transaction.tagSuccessCount}`
               : "",
@@ -4902,6 +5071,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
             transaction.httpFailureCount > 0
               ? `HTTP非2xx ${transaction.httpFailureCount}`
               : "",
+            transaction.partialFailureCount > 0 ? `API部分失敗 ${transaction.partialFailureCount}` : "",
             transaction.expectedStatusMismatchCount > 0
               ? `媒体期待status外 ${transaction.expectedStatusMismatchCount}`
               : "",
@@ -5055,7 +5225,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
       <td>${escapeHtml(timelineTimeLabel(event, reportPositions.get(event), data.events))}${reportPositions.has(event) ? `<br><small>${escapeHtml(placementDescription(event, reportPositions.get(event), state.timelineOrderMode, formatTime, placementHitName(reportPositions.get(event), data.events)))}</small>` : ""}</td>
       <td>${escapeHtml(event.platformLabel)}${event.context?.requestRoute ? `<br><strong>${escapeHtml(event.context.requestRoute.label)}</strong><br><small>${escapeHtml(event.context.requestRoute.evidence)}</small>` : ""}</td>
       <td>${escapeHtml(eventStagePresentation(event).label)}${event.platform === "adobe_analytics_appmeasurement" && eventRole(event) ? `<br>${escapeHtml(eventRole(event).label)}` : ""}${renderInputCallPath(event, true)}${renderAppMeasurementSource(event, true)}</td>
-      <td><strong>${escapeHtml(event.eventName)}</strong>${event.context?.captureTruncation?.truncated ? "<br><small>取得時に一部省略（保存JSONに省略理由あり）</small>" : ""}</td>
+      <td><strong>${escapeHtml(event.eventName)}</strong>${event.context?.unpairedHar ? "<br><strong>履歴・対応未確定（この行が別の送信かは不明）</strong>" : event.context?.pendingHar ? "<br><small>完了前の履歴</small>" : ""}${event.context?.requestBodyNote ? "<br><small>" + escapeHtml(event.context.requestBodyNote) + "</small>" : ""}${event.context?.captureTruncation?.truncated ? "<br><small>取得時に一部省略（保存JSONに省略理由あり）</small>" : ""}</td>
       <td>${escapeHtml(event.value ?? "—")}</td>
       <td>${escapeHtml(event.currency || "—")}</td>
       <td>${event.warnings?.length || 0}</td>
@@ -5104,7 +5274,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
     <p class="meta">${escapeHtml(data.project || "Default project")} · ${escapeHtml(data.page?.url || "")}<br>${escapeHtml(data.exportedAt)}</p>
     <div class="metrics">
       <div class="metric"><span>解析項目</span><strong>${data.summary.eventCount}</strong></div>
-      <div class="metric"><span>HTTP Requests</span><strong>${data.summary.physicalRequestCount}</strong></div>
+      <div class="metric"><span>HTTP Requests</span><strong>${data.summary.unpairedHistoryCount ? "少なくとも " : ""}${data.summary.physicalRequestCount}</strong>${data.summary.unpairedHistoryCount ? "対応未確定の履歴 " + data.summary.unpairedHistoryCount + " 行" : ""}</div>
       <div class="metric"><span>HTTP判別</span><strong>${data.summary.networkCount}</strong></div>
       <div class="metric"><span>Downstream</span><strong>${data.summary.downstreamTransactionCount || 0}</strong></div>
       <div class="metric"><span>Errors</span><strong>${data.summary.errorCount}</strong></div>
@@ -5169,10 +5339,13 @@ async function loadBufferedEvents() {
     type: "mfr:get-buffer",
     tabId
   }).catch(() => null);
-  if (generation !== captureGeneration || !response?.events) {
-    return;
+  if (generation !== captureGeneration) return;
+  for (const rawEvent of response?.events || []) {
+    ingestRawPageEvent(rawEvent, { capturePageId });
   }
-  for (const rawEvent of response.events) {
+  const earlyUpdates = state.startupAppMeasurementUpdates;
+  state.startupAppMeasurementUpdates = null;
+  for (const rawEvent of earlyUpdates?.values() || []) {
     ingestRawPageEvent(rawEvent, { capturePageId });
   }
 }
@@ -5196,9 +5369,81 @@ function inspectCurrentPage() {
   );
 }
 
+// A new top document can already have sent commands when onNavigated clears
+// the old capture. Keep only unconfirmed inputs for this one boundary. A URL
+// match, a queued snapshot or a clock cannot claim them.
+function pendingPageInputsAtNavigation() {
+  if (!state.recording) return null;
+  let beacons;
+  const pending = state.rawEvents.filter(event => {
+    const ctx = event.context;
+    if (event.stage !== "page" || event.capturePageId !== state.capturePageId ||
+        !ctx?.documentSessionId || !ctx.rawPageEventId || ctx.isTopFrame !== true ||
+        (ctx.frameId ?? 0) !== 0 || ctx.documentSessionId === state.confirmedPageSession) return false;
+    if (ctx.appMeasurementHitKey) {
+      beacons ??= appMeasurementBeaconKeys(state.rawEvents, state.capturePageId);
+      if (beacons.has(ctx.appMeasurementHitKey)) return false;
+    }
+    return true;
+  });
+  return pending.length ? pending : null;
+}
+
+function restoreConfirmedPageInputs(pending, sessionId) {
+  const observed = new Set(state.rawEvents.filter(e => e.stage === "page" &&
+    e.context.documentSessionId === sessionId && !e.context.historical)
+    .map(e => e.context.queueOccurrenceId).filter(Boolean));
+  const restored = pending.filter(e => e.context.documentSessionId === sessionId &&
+    !(e.context.historical && observed.has(e.context.queueOccurrenceId)));
+  if (!restored.length) return;
+  // A passive snapshot may have arrived since the clear. Prefer the original
+  // observation of that exact queue slot, never deduplicate by event name.
+  const occurrences = new Set();
+  const ids = new Set();
+  for (const { context } of restored) {
+    ids.add(context.rawPageEventId);
+    state.seenRawPageEventIds.add(rawPageEventKey({ sessionId, id: context.rawPageEventId }));
+    if (context.queueOccurrenceId) {
+      occurrences.add(context.queueOccurrenceId);
+      state.seenPageOccurrenceIds.delete(context.queueOccurrenceId);
+    }
+  }
+  state.rawEvents = state.rawEvents.filter(e => e.stage !== "page" ||
+    e.context.documentSessionId !== sessionId ||
+    (!ids.has(e.context.rawPageEventId) && !occurrences.has(e.context.queueOccurrenceId)));
+  addNormalizedEvents(restored.map(e => ({ ...e, capturePageId: state.capturePageId })));
+}
+
 function handleLivePageEvent(rawEvent) {
   if (!state.recording) return;
-  acceptPageCaptureHeartbeat(rawEvent);
+  const proof = acceptPageCaptureHeartbeat(rawEvent);
+  if (proof?.firstReply && rawEvent.isTopFrame === true) {
+    const { previousScope } = proof;
+    const pending = state.pendingNavigationInputs;
+    state.pendingNavigationInputs = null;
+    // The current probe can certify a new document after its first command.
+    // Never move prior commands from a previously confirmed page (e.g. BFCache).
+    if (state.confirmedPageSession !== rawEvent.sessionId &&
+        (previousScope === state.capturePageId - 1 || previousScope === `previous-document:${state.capturePageId}`)) {
+      if (pending) restoreConfirmedPageInputs(pending, rawEvent.sessionId);
+      let changed = false;
+      let previousBeacons;
+      for (const [index, event] of state.rawEvents.entries()) {
+        if (event.stage !== "page" ||
+            event.capturePageId !== previousScope || event.context.documentSessionId !== rawEvent.sessionId ||
+            event.context.isTopFrame !== true || (event.context.frameId ?? 0) !== 0) continue;
+        // A late proof must not separate a command from an existing Beacon.
+        if (event.context.appMeasurementHitKey) {
+          previousBeacons ??= appMeasurementBeaconKeys(state.rawEvents, previousScope);
+          if (previousBeacons.has(event.context.appMeasurementHitKey)) continue;
+        }
+        state.rawEvents[index] = { ...event, capturePageId: state.capturePageId };
+        changed = true;
+      }
+      if (changed) scheduleRecalculate();
+    }
+    state.confirmedPageSession = rawEvent.sessionId;
+  }
   ingestRawPageEvent(rawEvent);
 }
 
@@ -5215,97 +5460,6 @@ function opaqueNetworkIdentity(value) {
     `${(hashB >>> 0).toString(16).padStart(8, "0")}`;
 }
 
-function networkEntryIdentities(entry) {
-  if (!Number.isFinite(Date.parse(entry?.startedDateTime))) return null;
-  const sourceId = entry?._requestId ?? entry?.requestId;
-  const rawUrl = String(entry?.request?.url || "");
-  const rawBody = String(entry?.request?.postData?.text || "");
-  const baseIdentity = [
-    String(entry?.request?.method || "GET").toUpperCase(),
-    sanitizeUrl(rawUrl, {
-      maskPersonalData: false,
-      maskSecrets: false
-    }),
-    opaqueNetworkIdentity(rawUrl),
-    String(entry?.startedDateTime || "")
-  ].join("\n");
-  return {
-    base: baseIdentity,
-    source: (typeof sourceId === "string" && sourceId) || typeof sourceId === "number"
-      ? opaqueNetworkIdentity(String(sourceId)) : "",
-    exact: `${baseIdentity}\n${opaqueNetworkIdentity(rawBody)}`,
-    bodyMissing: rawBody === ""
-  };
-}
-
-function networkEntryIsProvisional(entry) {
-  return Number(entry?.response?.status) === 0 && Number(entry?.time) === 0;
-}
-
-function capturedRequestIsProvisional(request) {
-  return Number(request?.request?.status) === 0 &&
-    Number(request?.request?.duration) === 0;
-}
-
-function capturedRequestBodyMissing(request) {
-  return request?.rawBody == null || request.rawBody === "";
-}
-
-// Optional transport IDs can disambiguate two otherwise identical requests.
-// A generator-specific ID is not required when only one side supplies it.
-function compatibleNetworkRequestId(candidates, source) {
-  if (!candidates) return "";
-  if (source) {
-    for (const id of candidates) {
-      if (networkSourceIds.get(id) === source) return id;
-    }
-  }
-  if (candidates.size !== 1) return "";
-  const [id] = candidates;
-  return source && networkSourceIds.has(id) ? "" : id;
-}
-
-function existingNetworkRequestId(entry, identities) {
-  if (!identities) return "";
-  const exactRequestId = compatibleNetworkRequestId(
-    state.networkRequestIdsByIdentity.get(identities.exact), identities.source
-  );
-  if (exactRequestId) {
-    return exactRequestId;
-  }
-  const requestId = compatibleNetworkRequestId(
-    state.networkRequestIdsByBaseIdentity.get(identities.base), identities.source
-  );
-  if (!requestId) return "";
-  const existingRequest = state.capturedRequests.find((request) =>
-    request.id === requestId
-  );
-  if (!existingRequest) {
-    return "";
-  }
-  const oneBodyIsMissing = identities.bodyMissing !==
-    capturedRequestBodyMissing(existingRequest);
-  const oneCaptureIsProvisional = networkEntryIsProvisional(entry) ||
-    capturedRequestIsProvisional(existingRequest);
-  return oneBodyIsMissing && oneCaptureIsProvisional
-    ? requestId
-    : "";
-}
-
-function registerNetworkRequestIdentity(identities, requestGroupId) {
-  if (!identities) return;
-  if (identities.source) networkSourceIds.set(requestGroupId, identities.source);
-  if (!state.networkRequestIdsByIdentity.has(identities.exact)) {
-    state.networkRequestIdsByIdentity.set(identities.exact, new Set());
-  }
-  state.networkRequestIdsByIdentity.get(identities.exact).add(requestGroupId);
-  if (!state.networkRequestIdsByBaseIdentity.has(identities.base)) {
-    state.networkRequestIdsByBaseIdentity.set(identities.base, new Set());
-  }
-  state.networkRequestIdsByBaseIdentity.get(identities.base)
-    .add(requestGroupId);
-}
-
 function responseAvailabilityScore(value) {
   return {
     available: 5,
@@ -5319,13 +5473,22 @@ function responseAvailabilityScore(value) {
 
 function networkCaptureScore(capture) {
   return (Number(capture?.request?.status) > 0 ? 100_000 : 0) +
-    (Number(capture?.request?.duration) > 0 ? 10_000 : 0) +
-    responseAvailabilityScore(capture?.response?.availability) * 100 +
+    responseAvailabilityScore(capture?.response?.availability) * 10_000 +
+    (Number(capture?.request?.duration) > 0 ? 100 : 0) +
     (capture?.request?.mimeType ? 10 : 0) +
     (capture?.rawBody != null ? 1 : 0);
 }
 
-function replaceNetworkEvents(requestGroupId, events) {
+function replaceNetworkEvents(requestGroupId, events, preserveSelection = true) {
+  const selected = preserveSelection && state.selectedEventId && state.rawEvents.find(event =>
+    event.id === state.selectedEventId && event.context?.requestGroupId === requestGroupId);
+  if (selected) {
+    const same = events.filter(event => event && event.platform === selected.platform &&
+      event.eventName === selected.eventName && event.destinationId === selected.destinationId &&
+      event.transactionId === selected.transactionId &&
+      event.context?.requestEventIndex === selected.context?.requestEventIndex);
+    if (same.length === 1) state.selectedEventId = same[0].id;
+  }
   const previousLength = state.rawEvents.length;
   state.rawEvents = state.rawEvents.filter((event) =>
     !(event?.stage === "network" &&
@@ -5361,8 +5524,12 @@ function createNetworkContentLoader(entry) {
           reject(new Error(runtimeError.message || "Responseを取得できませんでした。"));
           return;
         }
+        if (typeof content !== "string") {
+          reject(new Error("ChromeからResponse本文を取得できませんでした。"));
+          return;
+        }
         resolve({
-          content: String(content ?? ""),
+          content,
           encoding: String(encoding || "")
         });
       });
@@ -5379,54 +5546,45 @@ function createNetworkContentLoader(entry) {
 }
 
 async function loadResponseContent(requestGroupId) {
-  const capturedRequest = state.capturedRequests.find(
-    (item) => item.id === requestGroupId
-  );
-  if (
-    !capturedRequest ||
-    capturedRequest.response?.availability !== "not-loaded"
-  ) {
-    return;
-  }
+  const capturedRequest = state.capturedRequests.find(item => item.id === requestGroupId);
+  if (!capturedRequest || capturedRequest.pendingHar ||
+      capturedRequest.response?.availability !== "not-loaded") return;
   const loader = responseContentLoaders.get(requestGroupId);
   if (!loader) {
-    capturedRequest.response = {
-      ...capturedRequest.response,
-      availability: "unavailable"
-    };
+    capturedRequest.response.availability = "unavailable";
     renderRequestDetail();
     return;
   }
 
-  responseContentLoaders.delete(requestGroupId);
-  capturedRequest.response = {
-    ...capturedRequest.response,
-    availability: "loading",
-    error: ""
+  // Keep the preview on its *source*. While getContent is pending the
+  // projected pair may split and its public request ID may change.
+  const generation = captureGeneration;
+  const response = loader.preview || capturedRequest.response;
+  const display = capturedRequest.response;
+  const setPreview = fields => {
+    Object.assign(response, fields);
+    if (display !== response) Object.assign(display, fields);
   };
+  responseContentLoaders.delete(requestGroupId);
+  setPreview({ availability: "loading", error: "" });
   renderRequestDetail();
   try {
     const { content, encoding } = await loader();
-    if (!state.capturedRequests.includes(capturedRequest)) return;
-    responseContentLoaders.delete(requestGroupId);
-    capturedRequest.response = attachResponseContent(
-      capturedRequest.response,
-      content,
-      { encoding }
-    );
+    if (generation !== captureGeneration) return;
+    setPreview(attachResponseContent(response, content, { encoding }));
   } catch (error) {
-    if (!state.capturedRequests.includes(capturedRequest)) return;
-    capturedRequest.response = {
-      ...capturedRequest.response,
-      availability: responseContentLoaders.has(requestGroupId) ? "not-loaded" : "error",
-      body: null,
+    if (generation !== captureGeneration) return;
+    setPreview({
+      availability: "error", body: null,
       error: String(error?.message || error || "Responseを取得できませんでした。")
-    };
+    });
   }
-  if (
-    state.selectedRequestGroupId === requestGroupId &&
-    state.requestDetailMode === "response"
-  ) {
+  if (loader.observation) {
+    const { row } = loader.observation;
+    if (row.packet.loader === loader) row.packet.loader = null;
+    publishNetworkObservations(loader.observation);
+  }
+  if (state.selectedRequestGroupId === requestGroupId && state.requestDetailMode === "response") {
     renderRequestDetail();
   }
   recalculateBrowserTraceLinks();
@@ -5435,53 +5593,164 @@ async function loadResponseContent(requestGroupId) {
   renderTraces();
 }
 
-function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
+function mergeNetworkPackets(first, second) {
+  if (!second) return first;
+  const a = first.capture;
+  const b = second.capture;
+  const sameStatus = a.request.status === b.request.status && a.pendingHar === b.pendingHar;
+  let delta = networkCaptureScore(b) - networkCaptureScore(a);
+  if (a.pendingHar !== b.pendingHar) delta = b.pendingHar ? -1 : 1;
+  else if (sameStatus) {
+    delta = b.response.originalChars - a.response.originalChars || delta;
+    if (a.response.availability === "loading" && b.response.availability !== "available") delta = -1;
+    if (b.response.availability === "loading" && a.response.availability !== "available") delta = 1;
+  }
+  const [winner, other] = delta > 0 ? [second, first] : [first, second];
+  const quality = packet => packet.capture.rawBody == null ? 0 :
+    packet.capture.requestBodyIncomplete ? 1 : 2;
+  const body = quality(other) > quality(winner) ||
+    (quality(other) === quality(winner) && other.textLength > winner.textLength) ? other : winner;
+  const source = winner.capture;
+  const fallback = other.capture;
+  const request = { ...source.request };
+  let response = source.response;
+  if (sameStatus) {
+    request.duration ||= fallback.request.duration;
+    request.mimeType ||= fallback.request.mimeType;
+    if (!response.headers.length && fallback.response.headers.length) {
+      const bytes = librarySourceBytes.get(response);
+      response = { ...response, headers: fallback.response.headers };
+      if (bytes != null) librarySourceBytes.set(response, bytes);
+    }
+  }
+  return {
+    capture: {
+      ...body.capture, pendingHar: source.pendingHar, request, response,
+      capturePageId: a.capturePageId,
+      callerEvidence: reconcileRequestCaller(a.callerEvidence,
+        a.capturePageId === b.capturePageId ? b.callerEvidence : null)
+    },
+    events: body.events, textLength: body.textLength, loader: winner.loader,
+    retry: sameStatus && fallback.response.availability === "not-loaded" ? other.loader : null
+  };
+}
+
+function publishNetworkObservations(observation) {
+  const { group } = observation;
+  const plan = observation.reconcile();
+  const remaining = new Set(plan.map(item => item.id));
+  for (const id of group.displayed.keys()) {
+    if (remaining.has(id)) continue;
+    group.displayed.delete(id);
+    state.capturedRequests = state.capturedRequests.filter(item => item.id !== id);
+    replaceNetworkEvents(id, []);
+    responseContentLoaders.delete(id);
+    adobeEdgeCorrelationRequestIds.delete(id);
+    adobeEdgeCorrelationLoads.delete(id);
+    networkRequestRevisions.delete(id);
+    scheduleRecalculate();
+  }
+  for (const { id, row, other, unpaired } of plan) {
+    row.displayId = id;
+    if (other) other.displayId = id;
+    const prior = group.displayed.get(id);
+    if (prior && prior.primary === row.packet && prior.secondary === other?.packet &&
+        prior.unpaired === unpaired && prior.availability === prior.capture.response.availability &&
+        row !== observation.row && other !== observation.row) continue;
+    const merged = other && row.order > other.order
+      ? mergeNetworkPackets(other.packet, row.packet)
+      : mergeNetworkPackets(row.packet, other?.packet);
+    const { capture: source, events: originals, loader, retry } = merged;
+    const capture = { ...source, id, ...(unpaired ? { unpairedHar: true } : {}) };
+    const events = originals.map(event => ({
+      ...event, capturePageId: capture.capturePageId, request: { ...capture.request },
+      context: { ...event.context, requestGroupId: id,
+        ...(capture.pendingHar ? { pendingHar: true } : {}),
+        ...(unpaired ? { unpairedHar: true } : {}) }
+    }));
+    const availability = capture.response.availability;
+    group.displayed.set(id, { primary: row.packet, secondary: other?.packet, unpaired,
+      capture, originals, availability });
+    responseContentLoaders.delete(id);
+    if (availability === "not-loaded" && loader) responseContentLoaders.set(id, loader);
+    if (availability === "loading" && retry) responseContentLoaders.set(id, retry);
+
+    const previous = prior?.capture;
+    if (previous && prior.originals === originals && previous.response === capture.response &&
+        previous.callerEvidence === capture.callerEvidence && prior.unpaired === unpaired &&
+        previous.request.duration === capture.request.duration &&
+        previous.request.mimeType === capture.request.mimeType) {
+      group.displayed.get(id).capture = previous;
+      continue;
+    }
+    if (previous) {
+      const index = state.capturedRequests.indexOf(previous);
+      if (index >= 0) state.capturedRequests[index] = capture;
+      replaceNetworkEvents(id, events);
+      adobeEdgeCorrelationRequestIds.delete(id);
+      adobeEdgeCorrelationLoads.delete(id);
+    } else {
+      state.capturedRequests.push(capture);
+      addNormalizedEvents(events);
+    }
+    networkRequestRevisions.set(id, (networkRequestRevisions.get(id) || 0) + 1);
+    if (!unpaired && !capture.pendingHar && events.length) requestGoogleRoutingSettings(capture, events);
+    if (state.traceTransactions.length && !unpaired && !capture.pendingHar &&
+        isAdobeEdgeTransportUrl(capture.request.url) && availability === "not-loaded") {
+      Promise.resolve().then(() => loadAdobeEdgeCorrelationIds(id)).then(() => {
+        recalculateBrowserTraceLinks();
+        renderHeader();
+        renderRequests();
+        renderTraces();
+      });
+    } else if (state.traceTransactions.length) {
+      recalculateBrowserTraceLinks();
+    }
+    if (!events.length) {
+      renderHeader();
+      renderRequests();
+    }
+  }
+}
+
+function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot = null } = {}) {
   if (!state.recording) {
     return;
   }
   const generation = captureGeneration;
-  const requestIdentities = networkEntryIdentities(entry);
-  // An ID-less provisional capture may be claimed by a different transport
-  // while getContent is pending. Reuse only an ID still matched at completion.
-  const reservedRequestGroupId = `request-${Date.now()}-${++requestSequence}`;
-
+  const started = Date.parse(entry.startedDateTime);
+  if (!Number.isFinite(started) ||
+      (capturePageId === state.capturePageId && started < state.capturePageStartedAt)) {
+    // A completion may arrive after navigation. Keep the HTTP, but never
+    // infer that a command on the newly loaded page sent it.
+    capturePageId = `previous-document:${capturePageId}`;
+  }
+  const observation = reserveObservation(state.networkObservations, entry, snapshot,
+    opaqueNetworkIdentity, () => `request-${Date.now()}-${++requestSequence}`);
+  const { row, group } = observation;
+  const requestGroupId = row.id;
+  const request = entry.request || {};
+  const bodyCapture = inspectRequestBody(request);
   const contentLoader = createNetworkContentLoader(entry);
   const finalizeEntry = ({
     responseContent = null,
     responseEncoding = ""
   } = {}) => {
     if (generation !== captureGeneration) return;
-    const existingRequestGroupId = existingNetworkRequestId(
-      entry,
-      requestIdentities
-    );
-    const requestGroupId = existingRequestGroupId || reservedRequestGroupId;
     const inlineResponseContent = entry.response?.content?.text;
-    const contentForClassification = responseContent ??
-      (typeof inlineResponseContent === "string"
-        ? inlineResponseContent
-        : "");
-    let events = parseNetworkEntries(entry, {
-      responseContent: contentForClassification,
-      requestGroupId
-    });
+    const parseOptions = {
+      responseContent: responseContent ?? (typeof inlineResponseContent === "string" ? inlineResponseContent : ""),
+      requestGroupId, bodyCapture
+    };
+    const events = safeNetworkEntries(entry, parseOptions);
     const detectedFamily = supportedNetworkFamily(entry);
-    const existingIndex = existingRequestGroupId
-      ? state.capturedRequests.findIndex((request) =>
-          request.id === existingRequestGroupId
-        )
-      : -1;
-    const existingRequest = existingIndex >= 0
-      ? state.capturedRequests[existingIndex]
-      : null;
-    const requestCapturePageId = existingRequest?.capturePageId ?? capturePageId;
-    for (const event of events) event.capturePageId = requestCapturePageId;
-    if (events.length === 0 && !detectedFamily && !existingRequest) {
+    if (!events.length && !detectedFamily && !row.packet && !parseOptions.parseFailed) {
+      if (!needsAdobeLibraryContent && observation.key && group.history.length + group.live.length === 1)
+        state.networkObservations.delete(observation.key);
       return;
     }
-    const observedCaller = capturePageId === requestCapturePageId ? extractRequestCallerEvidence(entry) : null;
-    const callerEvidence = reconcileRequestCaller(existingRequest?.callerEvidence, observedCaller);
-    const request = entry.request || {};
+    const incomplete = events.find(event => event.context?.requestBodyIncomplete)?.context;
+    const note = bodyCapture.note || incomplete?.requestBodyNote;
     const response = entry.response || {};
     let responseCapture = createResponseCapture(response, {
       method: request.method,
@@ -5502,13 +5771,15 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
     }
     const capturedRequest = {
       id: requestGroupId,
-      capturePageId: requestCapturePageId,
-      callerEvidence,
+      pendingHar: snapshot != null && !Number(response.status) && !(Number(entry.time) > 0),
+      ...(parseOptions.parseFailed ? { parseFailed: true } : {}),
+      capturePageId,
+      callerEvidence: extractRequestCallerEvidence(entry),
       timestamp:
         Date.parse(entry.startedDateTime || "") ||
         Date.now(),
       request: {
-        method: String(request.method || "GET").toUpperCase(),
+        method: String(request.method || "").toUpperCase(),
         url: sanitizeUrl(String(request.url || ""), {
           maskPersonalData: false,
           maskSecrets: false
@@ -5517,7 +5788,10 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
         duration: Number(entry.time) || 0,
         mimeType: response.content?.mimeType || ""
       },
-      rawBody: cloneCapturedValue(parsePostData(request.postData)),
+      rawBody: cloneCapturedValue(bodyCapture.body),
+      requestBodyFormat: sgtmBodyFormat(request.postData?.text),
+      ...(bodyCapture.incomplete || incomplete ? { requestBodyIncomplete: true } : {}),
+      ...(note ? { requestBodyNote: note } : {}),
       response: responseCapture,
       family: detectedFamily
         ? {
@@ -5529,103 +5803,21 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
               platform: events[0].platform,
               label: events[0].platformLabel
             }
-          : existingRequest?.family || null,
-      classified: events.length > 0 || Boolean(existingRequest?.classified)
+          : null,
+      classified: events.length > 0
     };
 
-    let scoreDelta = existingRequest
-      ? networkCaptureScore(capturedRequest) - networkCaptureScore(existingRequest)
-      : 1;
-    if (needsAdobeLibraryContent && existingRequest &&
-        existingRequest.request.status === capturedRequest.request.status) {
-      // For the same response, a better duration is not a better body. A
-      // shorter (or timed-out) late read must not undo source classification.
-      const sourceDelta = responseCapture.originalChars - existingRequest.response.originalChars;
-      if (sourceDelta > 0) scoreDelta = 1;
-      if (scoreDelta > 0) {
-        if (sourceDelta < 0) {
-          // Keep the events parsed from the full source, which may extend
-          // beyond the preview. Only supplement the missing HTTP metadata.
-          capturedRequest.response = existingRequest.response;
-          capturedRequest.family = existingRequest.family;
-          events = state.rawEvents
-            .filter(event => event.stage === "network" && event.context?.requestGroupId === requestGroupId)
-            .map(event => ({ ...event, request: { ...capturedRequest.request } }));
-        }
-        for (const metadata of [capturedRequest.request, ...events.map(event => event.request)]) {
-          metadata.duration ||= existingRequest.request.duration;
-          metadata.mimeType ||= existingRequest.request.mimeType;
-        }
-      }
+    const loader = !capturedRequest.pendingHar && responseCapture.availability === "not-loaded"
+      ? contentLoader : null;
+    if (loader) {
+      loader.preview = responseCapture;
+      loader.observation = observation;
     }
-    if (scoreDelta <= 0) {
-      // getHAR and onRequestFinished may expose different amounts of evidence
-      // for the same HTTP. Do not replace a better capture or add a second hit.
-      if (existingRequest.response.availability === "loading" && responseCapture.availability === "not-loaded") {
-        // Keep the replay as a retry only until the ongoing preview resolves.
-        responseContentLoaders.set(requestGroupId, contentLoader);
-      }
-      if (callerEvidence !== existingRequest.callerEvidence) {
-        existingRequest.callerEvidence = callerEvidence;
-        scheduleRecalculate();
-      }
-      registerNetworkRequestIdentity(
-        requestIdentities,
-        existingRequestGroupId
-      );
-      return;
-    }
-
-    if (existingRequest) {
-      state.capturedRequests[existingIndex] = capturedRequest;
-      responseContentLoaders.delete(requestGroupId);
-      adobeEdgeCorrelationRequestIds.delete(requestGroupId);
-      adobeEdgeCorrelationLoads.delete(requestGroupId);
-      replaceNetworkEvents(requestGroupId, events);
-    } else {
-      state.capturedRequests.push(capturedRequest);
-    }
-    registerNetworkRequestIdentity(requestIdentities, requestGroupId);
-    networkRequestRevisions.set(
-      requestGroupId,
-      (networkRequestRevisions.get(requestGroupId) || 0) + 1
-    );
-
-    if (
-      responseCapture.availability === "not-loaded" &&
-      contentLoader
-    ) {
-      responseContentLoaders.set(requestGroupId, contentLoader);
-    }
-
-    if (
-      state.traceTransactions.length > 0 &&
-      isAdobeEdgeTransportUrl(capturedRequest?.request?.url) &&
-      responseCapture.availability === "not-loaded"
-    ) {
-      Promise.resolve()
-        .then(() => loadAdobeEdgeCorrelationIds(requestGroupId))
-        .then(() => {
-          recalculateBrowserTraceLinks();
-          renderHeader();
-          renderRequests();
-          renderTraces();
-        });
-    } else if (state.traceTransactions.length > 0) {
-      recalculateBrowserTraceLinks();
-    }
-
-    if (!existingRequest && events.length > 0) {
-      addNormalizedEvents(events);
-      requestGoogleRoutingSettings(capturedRequest, events);
-      return;
-    }
-    if (existingRequest && events.length > 0) {
-      requestGoogleRoutingSettings(capturedRequest, events);
-      return;
-    }
-    renderHeader();
-    renderRequests();
+    const packet = { capture: capturedRequest, events, loader,
+      textLength: request.postData?.text?.length || 0 };
+    row.packet = row.packet?.capture.capturePageId === capturePageId
+      ? mergeNetworkPackets(row.packet, packet) : packet;
+    publishNetworkObservations(observation);
   };
 
   const url = String(entry.request?.url || "");
@@ -5633,22 +5825,16 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
     /(?:appmeasurement|librarycode_source|adobedtm\.com|\/at(?:\.min)?\.js(?:[?#]|$))/i
       .test(url);
   const inline = entry.response?.content;
-  if (!needsAdobeLibraryContent || !contentLoader) {
-    finalizeEntry();
-    return;
-  }
+  // Publish the physical request now. A late library read may refine
+  // classification, but must not be a prerequisite for visibility/export.
+  finalizeEntry();
+  if (!needsAdobeLibraryContent || !contentLoader) return;
 
-  // Live and startup HAR entries may be separate objects. Only coordinate
-  // exact identities on the same page, never URL-only or provisional aliases.
-  const readKey = requestIdentities
-    ? `${capturePageId}\n${requestIdentities.exact}` : "";
-  const source = requestIdentities?.source || "";
+  // Only the two observations of this reserved slot may share a read.
   function readLibrary(expired = null) {
     if (generation !== captureGeneration) return;
-    const reads = pendingAdobeLibraryReads.get(readKey) || new Map();
-    // Distinct explicit transport IDs must never wait for one another.
-    const pending = reads.get(source) || (reads.size === 1 &&
-      (source ? reads.get("") : reads.values().next().value));
+    const readKey = `${capturePageId}\n${row.displayId || requestGroupId}`;
+    const pending = pendingAdobeLibraryReads.get(readKey);
     if (pending && pending !== expired) {
       // Coalesce fast replays, but let another loader try promptly if the
       // first callback stalls. Recheck both the session and the cache once.
@@ -5663,31 +5849,15 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
       pending.then(resume, resume);
       return;
     }
-    const priorId = readKey && compatibleNetworkRequestId(
-      state.networkRequestIdsByIdentity.get(requestIdentities.exact), requestIdentities.source
-    );
-    const prior = priorId && state.capturedRequests.find(item => item.id === priorId);
+    const prior = state.capturedRequests.find(item => item.id === (row.displayId || requestGroupId));
     if (prior && prior.capturePageId === capturePageId &&
         librarySourceBytes.get(prior.response) >= Math.max(prior.response.contentSize, Number(inline?.size) || 0) &&
         !(typeof inline?.text === "string" && inline.text.length > prior.response.originalChars) &&
-        (prior.request.status === Number(entry.response?.status) || networkEntryIsProvisional(entry))) {
-      // Preserve full-source classification even when the saved preview was truncated.
-      const improvesMetadata = (!prior.request.duration && entry.time > 0) ||
-        (!prior.request.mimeType && inline?.mimeType);
-      if (!improvesMetadata) {
-        registerNetworkRequestIdentity(requestIdentities, prior.id);
-        const evidence = reconcileRequestCaller(prior.callerEvidence, extractRequestCallerEvidence(entry));
-        if (evidence !== prior.callerEvidence) {
-          prior.callerEvidence = evidence;
-          scheduleRecalculate();
-        }
-        return;
-      }
-      if (!prior.response.truncated &&
-          (prior.response.contentSize > 0 || Number(inline?.size) > 0)) {
-        finalizeEntry({ responseContent: prior.response.body, responseEncoding: prior.response.encoding });
-        return;
-      }
+        (prior.request.status === Number(entry.response?.status) ||
+          (snapshot != null && Number(entry.response?.status) === 0 && Number(entry.time) === 0))) {
+      // The projection already combined metadata. Never persist a preview
+      // borrowed from the other stream as evidence on this observation.
+      return;
     }
     const read = contentLoader().then(({ content, encoding }) => {
       // A shorter callback can also arrive with a complete inline HAR body.
@@ -5696,15 +5866,22 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId } = {}) {
         inline.text.length > content.length && inline.text.startsWith(content);
       finalizeEntry({ responseContent: useInline ? inline.text : content, responseEncoding: encoding });
     }).catch(() => finalizeEntry()).finally(() => {
-      if (reads.get(source) === read) reads.delete(source);
-      if (!reads.size && pendingAdobeLibraryReads.get(readKey) === reads) pendingAdobeLibraryReads.delete(readKey);
+      if (pendingAdobeLibraryReads.get(readKey) === read) pendingAdobeLibraryReads.delete(readKey);
     });
-    if (readKey) {
-      reads.set(source, read);
-      pendingAdobeLibraryReads.set(readKey, reads);
-    }
+    pendingAdobeLibraryReads.set(readKey, read);
   }
   readLibrary();
+}
+
+// A bad analytics payload must not discard the HTTP record or block the
+// rest of the snapshot. Do not include raw capture values in diagnostics.
+function safeNetworkEntries(entry, options) {
+  try {
+    return parseNetworkEntries(entry, options);
+  } catch {
+    options.parseFailed = true;
+    return [];
+  }
 }
 
 function loadHistoricalNetworkRequests() {
@@ -5715,10 +5892,18 @@ function loadHistoricalNetworkRequests() {
   }
   return new Promise((resolve) => {
     chrome.devtools.network.getHAR((harLog) => {
-      for (const entry of generation === captureGeneration ? harLog?.entries || [] : []) {
-        addNetworkEntry(entry, { capturePageId });
+      const entries = generation === captureGeneration ? harLog?.entries || [] : [];
+      const snapshot = prepareNetworkSnapshot();
+      let failed = 0;
+      for (const entry of entries) {
+        try {
+          addNetworkEntry(entry, { capturePageId, snapshot });
+        } catch {
+          failed++;
+        }
       }
       resolve();
+      if (failed) showToast("通信履歴のうち" + failed + "件を読み取れませんでした。Networkでも確認してください。", "error");
     });
   });
 }
@@ -5957,7 +6142,7 @@ async function loadAdobeEdgeCorrelationIds(requestGroupId) {
       : adobeEdgeRequestIdsFromResponse({
           availability: "available",
           body: content
-        });
+        }, { keepInvalid: true });
     adobeEdgeCorrelationRequestIds.set(requestGroupId, requestIds);
   }).catch(() => {
     if (
@@ -6133,15 +6318,18 @@ chrome.devtools.network.onRequestFinished.addListener((entry) => {
 
 chrome.devtools.network.onNavigated.addListener((url) => {
   cancelGoogleRoutingProbes();
+  const pending = state.preserveLog ? null : pendingPageInputsAtNavigation();
   state.capturePageId += 1;
   state.capturePageStartedAt = Date.now();
   if (!state.preserveLog) {
-    clearSession({ notify: false });
+    clearSession({ notify: false, navigation: true });
+    state.pendingNavigationInputs = pending;
   } else {
-    // Identical inputs on a new document are new observations, even with logs kept.
+    state.pendingNavigationInputs = null;
+    // Queue slots already include the document, frame, instance and generation.
+    // A new document can report a slot on both sides of onNavigated.
     state.seenLivePageFingerprintCounts.clear();
     state.matchedHistoricalPageFingerprintCounts.clear();
-    state.seenPageOccurrenceIds.clear();
     state.seenLegacyHistoricalFingerprints.clear();
   }
   state.page.url = sanitizeUrl(url, {
