@@ -48,6 +48,7 @@
 !/lib/timeline-hit-google-adobe.js
 !/lib/timeline-hit-line-yahoo.js
 !/lib/timeline-hit-order.js
+!/lib/timeline-hit-products.js
 !/lib/timeline-hit-social.js
 !/lib/timeline-order.js
 !/lib/timeline-selection.js

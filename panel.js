@@ -21,6 +21,7 @@ import {
 import {
   buildSgtmClientMapping,
   buildSgtmTransformationDiff,
+  compareSgtmTransformation,
   flattenSgtmFields
 } from "./lib/sgtm-summary.js";
 import { formatJsonForDisplay } from "./lib/display-json.js";
@@ -683,8 +684,10 @@ function requestGoogleRoutingSettings(request, events) {
 
 function recalculateBrowserTraceLinks() {
   const capturedRequests = state.capturedRequests.map((request) => {
-    const correlationRequestIds = previewEdgeIds.get(request.response) ??
-      adobeEdgeCorrelationRequestIds.get(request.id);
+    // A known short HAR must not authorize XDM fallback before the tab
+    // opens, or supply an ID from a syntactically valid response prefix.
+    const correlationRequestIds = request.response?.partialHarBody ? [null] :
+      previewEdgeIds.get(request.response) ?? adobeEdgeCorrelationRequestIds.get(request.id);
     if (!correlationRequestIds) {
       return request;
     }
@@ -2095,7 +2098,7 @@ function renderTraceSources() {
           ? `<span class="trace-source-note" title="Downstream取引の構成に使わなかったイベント">取引外 ${source.unlinkedEventCount} events</span>`
           : ""}
         ${source.warnings?.length > 0
-          ? `<span class="trace-source-warning">警告 ${source.warnings.length}</span>`
+          ? `<span class="trace-source-warning" title="${isSgtm ? escapeHtml(source.warnings.slice(0, 10).map(warning => warning.detail).join("\n")) : ""}">警告 ${source.warnings.length}</span>`
           : ""}
       </article>
     `;
@@ -2250,7 +2253,15 @@ function renderSgtmClientMappingTable(mapping) {
 }
 
 function renderSgtmTransformationDiff(transformation) {
+  const comparison = transformation.comparison || compareSgtmTransformation(transformation);
+  const missing = [comparison.missingBefore && "変換前", comparison.missingAfter && "変換後"].filter(Boolean);
+  if (missing.length) {
+    return `<p class="trace-summary-empty">${missing.join("・")}のEvent Dataを取得できないため、比較できません。</p>`;
+  }
   const diff = buildSgtmTransformationDiff(transformation);
+  if (comparison.changes.length && !diff.length) {
+    return '<p class="trace-summary-empty">Event Dataに変更がありますが、変更箇所を表示できません。</p>';
+  }
   if (diff.length === 0) {
     return '<p class="trace-summary-empty">Event Dataの変更は観測されませんでした。</p>';
   }
@@ -2268,13 +2279,14 @@ function renderSgtmTransformationDiff(transformation) {
             <tr>
               <th scope="row"><code>${escapeHtml(row.name)}</code></th>
               <td>${escapeHtml(changeLabels[row.change] || row.change)}</td>
-              <td>${escapeHtml(traceSummaryValue(row.before))}</td>
-              <td>${escapeHtml(traceSummaryValue(row.after))}</td>
+              <td>${escapeHtml(row.before === null ? "null" : traceSummaryValue(row.before))}</td>
+              <td>${escapeHtml(row.after === null ? "null" : traceSummaryValue(row.after))}</td>
             </tr>
           `).join("")}
         </tbody>
       </table>
     </div>
+    ${comparison.omittedCount ? `<p>表示上限のため、ほか${escapeHtml(comparison.omittedCount)}件の変更を省略しています。</p>` : ""}
   `;
 }
 
@@ -2953,7 +2965,7 @@ function renderSgtmTraceDetail(transaction) {
     ${renderSgtmFailureSummary(failures, { outboundRequests })}
 
     <div class="detail-metrics">
-      <div class="detail-metric"><span>入口Request</span><strong>1</strong></div>
+      <div class="detail-metric"><span>入口Request</span><strong>${transaction.inboundMissing ? "未取得" : "1"}</strong></div>
       <div class="detail-metric"><span>論理イベント</span><strong>${events.length}</strong></div>
       <div class="detail-metric"><span>Client</span><strong class="scope-value">${escapeHtml(clientNames.join(", ") || "—")}</strong></div>
       <div class="detail-metric"><span>Tag成功／失敗</span><strong>${transaction.tagSuccessCount || 0} / ${transaction.tagFailureCount || 0}</strong></div>
@@ -2966,7 +2978,7 @@ function renderSgtmTraceDetail(transaction) {
       <div class="detail-section-heading">
         <div>
           <h3>入口 — ブラウザ等 → sGTM</h3>
-          <p class="detail-section-description">1本の物理RequestをClientがclaimし、1件以上の論理イベントへ変換します。</p>
+          <p class="detail-section-description">${events.length ? "同じ入口Requestに対応する論理イベントと出口HTTPを表示します。" : "論理イベントの記録がないため、Clientの処理とTagの実行結果は未特定です。"}</p>
         </div>
         ${browserLink
           ? '<span class="confidence-chip confidence-high">ブラウザRequestと高確度リンク</span>'
@@ -2977,7 +2989,7 @@ function renderSgtmTraceDetail(transaction) {
         <div class="trace-observation-content">
           <header><span class="trace-stage-label">sGTM受信</span><span class="trace-service service-edge">Server Container</span><span class="trace-data-source source-http">実HTTP・sGTM Preview観測</span></header>
           <strong>${escapeHtml(inboundRequest.method || "メソッド未取得")} ${escapeHtml(inboundRequest.url || "—")}</strong>
-          <p class="trace-stage-description">ブラウザGoogle tag等からtagging serverへ到着したRequestです。GA4 backendから転送されたRequestではありません。</p>
+          <p class="trace-stage-description">${transaction.inboundMissing ? "入口Requestの記録を取得できません。" : "sGTM Previewに記録された受信Requestです。"}</p>
           ${browserLink
             ? `<p class="detail-section-description">${escapeHtml(browserLink.evidence?.[0]?.detail || "ブラウザRequestとsGTM受信Requestが一致しました。")} 比較値そのものはrelationへ保存しません。</p>
               <button class="button button-ghost" data-open-trace-request="${escapeHtml(browserLink.requestGroupId)}" type="button">ブラウザ側の物理HTTP Requestを見る →</button>`
@@ -3002,7 +3014,7 @@ function renderSgtmTraceDetail(transaction) {
 
     <section class="detail-section">
       <h3>sGTM内の論理イベント処理</h3>
-      <p class="detail-section-description">同じ入口Requestから複数イベントが生成された場合も、Client変換・Transformation・Tag実行をイベント別に分けます。</p>
+      <p class="detail-section-description">${events.length ? "同じ入口Requestから複数イベントが生成された場合も、Client変換・Transformation・Tag実行をイベント別に分けます。" : "論理イベント未記録。HTTPの記録だけを表示します。"}</p>
       <div class="sgtm-event-chain-list">
         ${events.map((event, index) =>
           renderSgtmEventProcessing(event, index, events.length, inboundRequest, firingLinks[index], outboundRequests)
@@ -3406,6 +3418,9 @@ function displayedResponseBody(response, group) {
 
 function renderResponseBody(response, group) {
   const availability = response?.availability || "unavailable";
+  if (availability === "pending") {
+    return '<p class="muted">通信履歴では受信途中の可能性があります。Response本文の有無はまだ判断できません。</p>';
+  }
   if (availability === "loading" || availability === "not-loaded") {
     return '<p class="muted response-loading">Response bodyを取得しています…</p>';
   }
@@ -3428,7 +3443,9 @@ function renderResponseBody(response, group) {
   }
   const body = displayedResponseBody(response, group);
   return `
-    ${response.possiblePartial
+    ${response.partialHarBody
+      ? `<p class="response-preview-note">通信履歴では受信途中の可能性があります。取得できた先頭 ${response.capturedChars.toLocaleString()} 文字を表示します。</p>`
+      : response.possiblePartial
       ? `<p class="response-preview-note">記録サイズより短い本文です。取得できた先頭 ${response.capturedChars.toLocaleString()} 文字を表示します。全文はNetworkで確認してください。</p>`
       : response.truncated
       ? `<p class="response-preview-note">先頭 ${response.capturedChars.toLocaleString()} 文字を表示しています（全 ${response.originalChars.toLocaleString()} 文字）。全文はChrome DevToolsのNetworkで確認してください。</p>`
@@ -4876,7 +4893,7 @@ function buildExportData({ sgtmFailureSummaries, sgtmSuppressionSummaries } = {}
   const browserTraceDiagnostics = traceReferences(state.browserTraceDiagnostics);
   return {
     format: "martech-flight-recorder-session",
-    version: "0.2.3",
+    version: "0.2.4",
     personalDataMasked: state.maskPersonalData,
     secretsMasked: state.maskSecrets,
     preserveLog: state.preserveLog,
@@ -4912,7 +4929,7 @@ function sgtmTraceForOutput(transaction, events, options = {}) {
   // A tag may copy user_id from Event Data into an unrelated outbound key.
   // Index aliases once per group for URL strings, not once per outbound.
   const group = { transaction, events };
-  const linkedValues = events.length && (state.maskPersonalData || state.maskSecrets)
+  const linkedValues = (events.length || transaction.inboundRequest) && (state.maskPersonalData || state.maskSecrets)
     ? collectLinkedSensitiveValues(group, state) : undefined;
   return sanitizeOutputValue(group, { ...options, linkedValues });
 }
@@ -5203,8 +5220,9 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
             <strong>${outboundRequests.length} outbound</strong>
           </header>
           ${renderSgtmFailureSummary(sgtmFailureSummaries[transactionPosition] || buildSgtmFailureSummary(transaction, events), { interactive: false, outboundRequests })}
+          ${!events.length ? "<p>論理イベント未記録。HTTPの記録だけを表示します。</p>" : ""}
           <details class="sgtm-payload-details" open>
-            <summary>入口 — ブラウザ等 → sGTM（実HTTP・sGTM Preview観測）</summary>
+            <summary>入口 — ブラウザ等 → sGTM（${transaction.inboundMissing ? "入口Request未取得" : "実HTTP・sGTM Preview観測"}）</summary>
             <p class="trace-path-note">${escapeHtml(inboundRequest.method || "—")} ${escapeHtml(inboundRequest.url || "—")}</p>
             <div class="sgtm-payload-grid">
               <section><h5>Query</h5><pre>${escapeHtml(reportJson(inboundRequest.query || {}))}</pre>
@@ -5216,6 +5234,10 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
           </details>
           <h4>内部処理 — イベントごとの発火タグと送信リクエスト</h4>
           ${events.map((item, index) => `<section><h5>論理イベント ${index + 1}：${escapeHtml(item.eventName || item.name || "event")}</h5>
+            ${(item.payload?.transformations || []).map(transformation => `
+              <details class="sgtm-payload-details"><summary>Transformation：${escapeHtml(transformation.name || transformation.type || "Event Data差分")}</summary>
+                ${renderSgtmTransformationDiff(transformation)}
+              </details>`).join("")}
             ${renderSgtmTagTable(item.payload?.tags, index, firingLinks[index], outboundRequests, prefix)}
             ${firingLinks[index].unassigned.length ? `<p>タグ実行を特定できないHTTP：${renderSgtmHttpRefs(firingLinks[index].unassigned, outboundRequests, prefix)}</p>` : ""}
           </section>`).join("")}
@@ -5645,6 +5667,15 @@ async function loadResponseContent(requestGroupId) {
     const { row } = loader.observation;
     if (row.packet.loader === loader) row.packet.loader = null;
     publishNetworkObservations(loader.observation);
+    // A short read may have exposed the other observation's unused loader.
+    // Follow only this row's current projection; the old ID can be reused
+    // by a different row when concurrent requests become distinguishable.
+    const alternate = responseContentLoaders.get(row.displayId);
+    if (response.possiblePartial && alternate && alternate !== loader &&
+        row.displayId === requestGroupId) {
+      await loadResponseContent(row.displayId);
+      if (generation !== captureGeneration) return;
+    }
   }
   if (state.selectedRequestGroupId === requestGroupId && state.requestDetailMode === "response") {
     renderRequestDetail();
@@ -5668,33 +5699,91 @@ function mergeNetworkPackets(first, second) {
     if (b.response.availability === "loading" && a.response.availability !== "available") delta = 1;
   }
   const [winner, other] = delta > 0 ? [second, first] : [first, second];
-  const quality = packet => packet.capture.rawBody == null ? 0 :
-    packet.capture.requestBodyIncomplete ? 1 : 2;
+  // null alone cannot distinguish an unobserved body from a confirmed
+  // empty POST. Select request evidence independently of the response.
+  const quality = packet => packet.capture.rawBody == null
+    ? (packet.confirmedEmpty ? 1 : 0)
+    : (packet.capture.requestBodyIncomplete ? 2 : 3);
   const body = quality(other) > quality(winner) ||
     (quality(other) === quality(winner) && other.textLength > winner.textLength) ? other : winner;
   const source = winner.capture;
   const fallback = other.capture;
   const request = { ...source.request };
   let response = source.response;
+  let loader = winner.loader;
   if (sameStatus) {
-    request.duration ||= fallback.request.duration;
+    // Body availability and elapsed time are independent. A HAR read can
+    // already contain all text while Chrome still awaits the last chunk.
+    // Replayed HAR snapshots can also arrive in reverse progress order.
+    const newest = first.finished !== second.finished ? (first.finished ? first : second) :
+      b.request.duration > a.request.duration ? second : first;
+    request.duration = newest.capture.request.duration > 0 ? newest.capture.request.duration :
+      Math.max(a.request.duration, b.request.duration);
     request.mimeType ||= fallback.request.mimeType;
-    if (!response.headers.length && fallback.response.headers.length) {
+    const latest = newest.capture.response;
+    // A short getContent result is not conclusive even when both HAR size
+    // fields already show the final byte count. Keep the first preview on
+    // its source so it survives a failed read from the other stream.
+    if (first.finished !== second.finished && response.possiblePartial &&
+        fallback.response.contentSize === response.contentSize && other.loader &&
+        ["not-loaded", "loading"].includes(fallback.response.availability)) {
+      response = fallback.response;
+      loader = other.loader;
+    }
+    if (latest !== response && (latest.contentSize > response.contentSize ||
+        latest.bodySize > response.bodySize || newest.capture.request.duration > source.request.duration)) {
+      // Chrome supplies decoded byte counts, not the UTF-8 length of its
+      // JS string. A Shift_JIS prefix can re-encode to as many bytes as
+      // the full response. Prefer measured growth over that estimate.
+      const grew = latest.contentSize > response.contentSize;
+      const partial = response.body && (response.possiblePartial || (grew &&
+        ((response.contentSize > 0 && /[^\x00-\x7F]/.test(response.body)) || response.truncated ||
+          new TextEncoder().encode(response.body).length < latest.contentSize)));
+      if ((!response.body || partial) && (newest.loader ||
+          (latest.body && latest.originalChars >= response.originalChars))) {
+        response = latest;
+        loader = newest.loader;
+      } else {
+        const ids = previewEdgeIds.get(response);
+        const bytes = librarySourceBytes.get(response);
+        response = { ...response, contentSize: latest.contentSize || response.contentSize,
+          bodySize: latest.bodySize || response.bodySize,
+          ...(partial ? { truncated: true, possiblePartial: true } : {}) };
+        if (ids && !partial) previewEdgeIds.set(response, ids);
+        if (bytes != null && !partial) librarySourceBytes.set(response, bytes);
+      }
+    }
+    // A save may precede the second read. Keep the bounded preview on
+    // the projection only, never on the unused loader's source packet.
+    if (first.finished !== second.finished && source.response.body && !response.body &&
+        ["not-loaded", "loading"].includes(response.availability)) {
+      const { body, originalChars, capturedChars } = source.response;
+      response = { ...response, body, originalChars, capturedChars,
+        truncated: true, possiblePartial: true };
+    }
+    const headers = source.response.headers.length ? source.response.headers : fallback.response.headers;
+    if (!response.headers.length && headers.length) {
       const bytes = librarySourceBytes.get(response);
       const ids = previewEdgeIds.get(response);
-      response = { ...response, headers: fallback.response.headers };
+      response = { ...response, headers };
       if (ids) previewEdgeIds.set(response, ids);
       if (bytes != null) librarySourceBytes.set(response, bytes);
     }
   }
+  // Matching the transport does not resolve a conflicting document scope.
+  // Isolate this projection from page inputs and script indexes, regardless
+  // of arrival order. Keep the completion's own initiator, not a HAR guess.
+  const samePage = a.capturePageId === b.capturePageId;
+  const live = first.finished ? a : b;
   return {
     capture: {
       ...body.capture, pendingHar: source.pendingHar, request, response,
-      capturePageId: a.capturePageId,
-      callerEvidence: reconcileRequestCaller(a.callerEvidence,
-        a.capturePageId === b.capturePageId ? b.callerEvidence : null)
+      capturePageId: samePage ? a.capturePageId : `unresolved:${live.id}`,
+      callerEvidence: samePage
+        ? reconcileRequestCaller(a.callerEvidence, b.callerEvidence) : live.callerEvidence
     },
-    events: body.events, textLength: body.textLength, loader: winner.loader,
+    events: body.events, textLength: body.textLength, confirmedEmpty: body.confirmedEmpty, loader,
+    finished: first.finished || second.finished,
     retry: sameStatus && fallback.response.availability === "not-loaded" ? other.loader : null
   };
 }
@@ -5714,36 +5803,19 @@ function publishNetworkObservations(observation) {
     networkRequestRevisions.delete(id);
     scheduleRecalculate();
   }
-  for (const { id, row, other, unpaired } of plan) {
+  for (const { id, row, other, unpaired, isolatePage } of plan) {
     row.displayId = id;
     if (other) other.displayId = id;
     const prior = group.displayed.get(id);
-    if (prior && prior.primary === row.packet && prior.secondary === other?.packet &&
+    if (prior && prior.primary === row.packet && prior.secondary === other?.packet && prior.isolatePage === isolatePage &&
         prior.unpaired === unpaired && prior.availability === prior.capture.response.availability &&
         row !== observation.row && other !== observation.row) continue;
     const merged = other && row.order > other.order
       ? mergeNetworkPackets(other.packet, row.packet)
       : mergeNetworkPackets(row.packet, other?.packet);
-    if (other?.receiving && row.responseSize === other.declaredSize) {
-      // A HAR snapshot can already have HTTP 200 while its body is still
-      // arriving. Prefer the completed timing/loader, preserving any text.
-      const complete = row.packet.capture;
-      merged.capture.request = complete.request;
-      const priorResponse = merged.capture.response;
-      const partial = priorResponse.body && !priorResponse.truncated &&
-        new TextEncoder().encode(priorResponse.body).length < row.responseSize;
-      if (!priorResponse.body || (partial && row.packet.loader)) {
-        merged.capture.response = complete.response;
-        merged.loader = row.packet.loader;
-      } else if (priorResponse !== complete.response) {
-        merged.capture.response = { ...priorResponse, contentSize: complete.response.contentSize,
-          bodySize: complete.response.bodySize, ...(partial ? { truncated: true, possiblePartial: true } : {}) };
-        const ids = previewEdgeIds.get(priorResponse);
-        if (ids && !partial) previewEdgeIds.set(merged.capture.response, ids);
-      }
-    }
     const { capture: source, events: originals, loader, retry } = merged;
-    const capture = { ...source, id, ...(unpaired ? { unpairedHar: true } : {}) };
+    const capture = { ...source, id, ...(unpaired ? { unpairedHar: true } : {}),
+      ...(isolatePage ? { capturePageId: `unresolved:${id}` } : {}) };
     const events = originals.map(event => ({
       ...event, capturePageId: capture.capturePageId, request: { ...capture.request },
       context: { ...event.context, requestGroupId: id,
@@ -5751,7 +5823,7 @@ function publishNetworkObservations(observation) {
         ...(unpaired ? { unpairedHar: true } : {}) }
     }));
     const availability = capture.response.availability;
-    group.displayed.set(id, { primary: row.packet, secondary: other?.packet, unpaired,
+    group.displayed.set(id, { primary: row.packet, secondary: other?.packet, unpaired, isolatePage,
       capture, originals, availability });
     responseContentLoaders.delete(id);
     if (availability === "not-loaded" && loader) responseContentLoaders.set(id, loader);
@@ -5759,6 +5831,7 @@ function publishNetworkObservations(observation) {
 
     const previous = prior?.capture;
     if (previous && prior.originals === originals && previous.response === capture.response &&
+        previous.capturePageId === capture.capturePageId &&
         previous.callerEvidence === capture.callerEvidence && prior.unpaired === unpaired &&
         previous.request.duration === capture.request.duration &&
         previous.request.mimeType === capture.request.mimeType) {
@@ -5836,6 +5909,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
     const response = entry.response || {};
     let responseCapture = createResponseCapture(response, {
       method: request.method,
+      partialHarBody: observation.partialHarBody,
       canLoadContent: Boolean(contentLoader)
     });
     if (responseContent !== null) {
@@ -5897,7 +5971,8 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
       loader.preview = responseCapture;
       loader.observation = observation;
     }
-    const packet = { capture: capturedRequest, events, loader,
+    const packet = { capture: capturedRequest, events, loader, finished: snapshot == null,
+      confirmedEmpty: request.bodySize === 0 && !capturedRequest.requestBodyIncomplete,
       textLength: request.postData?.text?.length || 0 };
     row.packet = row.packet?.capture.capturePageId === capturePageId
       ? mergeNetworkPackets(row.packet, packet) : packet;
