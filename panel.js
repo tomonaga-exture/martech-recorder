@@ -5941,7 +5941,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
       responseCapture.encoding);
     const capturedRequest = {
       id: requestGroupId,
-      pendingHar: snapshot != null && !Number(response.status) && !(Number(entry.time) > 0),
+      pendingHar: observation.pendingHar,
       ...(parseOptions.parseFailed ? { parseFailed: true } : {}),
       capturePageId,
       callerEvidence: extractRequestCallerEvidence(entry),
@@ -6040,8 +6040,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
     if (prior && !inlinePacket?.inlineTail && prior.capturePageId === capturePageId &&
         librarySourceBytes.get(prior.response) >= Math.max(prior.response.contentSize, Number(inline?.size) || 0) &&
         !(typeof inline?.text === "string" && inline.text.length > prior.response.originalChars) &&
-        (prior.request.status === Number(entry.response?.status) ||
-          (snapshot != null && Number(entry.response?.status) === 0 && Number(entry.time) === 0))) {
+        (prior.request.status === Number(entry.response?.status) || observation.pendingHar)) {
       // The projection already combined metadata. Never persist a preview
       // borrowed from the other stream as evidence on this observation.
       if (!librarySourceBytes.has(row.packet?.capture.response)) row.deferredLibraryRead = readLibrary;
@@ -6082,7 +6081,7 @@ function loadHistoricalNetworkRequests() {
   return new Promise((resolve) => {
     chrome.devtools.network.getHAR((harLog) => {
       const entries = generation === captureGeneration ? harLog?.entries || [] : [];
-      const snapshot = prepareNetworkSnapshot();
+      const snapshot = prepareNetworkSnapshot(entries, state.networkObservations, opaqueNetworkIdentity);
       // DevTools can retain several documents, even across reloads of the
       // same URL. A HAR page reference groups rows, but cannot prove which
       // document is live. Never expose Chrome's raw references in exports.
