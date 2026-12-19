@@ -309,10 +309,11 @@ function sanitizeUrlStrings(
   if (typeof value === "string") {
     if (relatedBody && /^\/(?!\/)/.test(value)) {
       const base = "https://sgtm.invalid";
-      return sanitizeUrl(base + value, { relatedBody, linkedValues, maskPersonalData, maskSecrets }).slice(base.length);
+      return sanitizeUrl(base + value, { relatedBody, linkedValues, maskPersonalData, maskSecrets, mixedText: true }).slice(base.length);
     }
     return /^https?:\/\//i.test(value)
       ? sanitizeUrl(value, {
+          mixedText: true,
           relatedBody,
           linkedValues,
           maskPersonalData,
@@ -2328,7 +2329,7 @@ function sgtmOutboundStatus(outbound) {
         : `媒体期待status未判定${successRule ? ` (${successRule})` : ""}`,
     label: status
       ? `HTTP ${status}${succeeded ? " · 2xx" : failed ? " · 非2xx" : ""}`
-      : "Response未観測"
+      : "HTTP status未取得"
   };
 }
 
@@ -3182,19 +3183,19 @@ function renderTraceDetail() {
       </div>
       <div class="detail-metric">
         <span>Report Suite</span>
-        <strong class="scope-value">${escapeHtml(transaction.reportSuites.join(", ") || "—")}</strong>
+        <strong class="scope-value">${escapeHtml(sanitizeOutputValue(transaction.reportSuites).join(", ") || "—")}</strong>
       </div>
       <div class="detail-metric">
         <span>Datastream</span>
-        <strong class="identifier-value">${escapeHtml(transaction.datastreamIds.join(", ") || "—")}</strong>
+        <strong class="identifier-value">${escapeHtml(sanitizeOutputValue(transaction.datastreamIds).join(", ") || "—")}</strong>
       </div>
       <div class="detail-metric">
         <span>AEP Dataset</span>
-        <strong class="identifier-value">${escapeHtml(transaction.datasetIds.join(", ") || "—")}</strong>
+        <strong class="identifier-value">${escapeHtml(sanitizeOutputValue(transaction.datasetIds).join(", ") || "—")}</strong>
       </div>
       <div class="detail-metric">
         <span>Flow</span>
-        <strong class="identifier-value">${escapeHtml(transaction.flowIds.join(", ") || "—")}</strong>
+        <strong class="identifier-value">${escapeHtml(sanitizeOutputValue(transaction.flowIds).join(", ") || "—")}</strong>
       </div>
     </div>
 
@@ -4893,7 +4894,7 @@ function buildExportData({ sgtmFailureSummaries, sgtmSuppressionSummaries } = {}
   const browserTraceDiagnostics = traceReferences(state.browserTraceDiagnostics);
   return {
     format: "martech-flight-recorder-session",
-    version: "0.2.4",
+    version: "0.2.5",
     personalDataMasked: state.maskPersonalData,
     secretsMasked: state.maskSecrets,
     preserveLog: state.preserveLog,
@@ -4997,7 +4998,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
     const httpSuccess = outbound?.httpSuccess === true ||
       (outbound?.httpSuccess == null && statusCode >= 200 && statusCode < 300);
     const httpResult = statusCode == null
-      ? "Response未観測"
+      ? "HTTP status未取得"
       : httpSuccess
         ? `HTTP ${statusCode} · 2xx`
         : `HTTP ${statusCode} · 非2xx`;
@@ -5695,6 +5696,8 @@ function mergeNetworkPackets(first, second) {
   if (a.pendingHar !== b.pendingHar) delta = b.pendingHar ? -1 : 1;
   else if (sameStatus) {
     delta = b.response.originalChars - a.response.originalChars || delta;
+    if (a.response.originalChars === b.response.originalChars && first.inlineTail && second.inlineTail &&
+        first.inlineTail.repaired !== second.inlineTail.repaired) delta = second.inlineTail.repaired ? 1 : -1;
     if (a.response.availability === "loading" && b.response.availability !== "available") delta = -1;
     if (b.response.availability === "loading" && a.response.availability !== "available") delta = 1;
   }
@@ -5783,6 +5786,7 @@ function mergeNetworkPackets(first, second) {
         ? reconcileRequestCaller(a.callerEvidence, b.callerEvidence) : live.callerEvidence
     },
     events: body.events, textLength: body.textLength, confirmedEmpty: body.confirmedEmpty, loader,
+    inlineTail: response.body === source.response.body ? winner.inlineTail : undefined,
     finished: first.finished || second.finished,
     retry: sameStatus && fallback.response.availability === "not-loaded" ? other.loader : null
   };
@@ -5806,6 +5810,13 @@ function publishNetworkObservations(observation) {
   for (const { id, row, other, unpaired, isolatePage } of plan) {
     row.displayId = id;
     if (other) other.displayId = id;
+    // A second completion can undo a tentative HAR/live pairing. The
+    // skipped source must then classify itself using its own getContent.
+    if (!other && row.deferredLibraryRead) {
+      const resume = row.deferredLibraryRead;
+      row.deferredLibraryRead = null;
+      Promise.resolve().then(() => resume());
+    }
     const prior = group.displayed.get(id);
     if (prior && prior.primary === row.packet && prior.secondary === other?.packet && prior.isolatePage === isolatePage &&
         prior.unpaired === unpaired && prior.availability === prior.capture.response.availability &&
@@ -5887,6 +5898,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
   const request = entry.request || {};
   const bodyCapture = inspectRequestBody(request);
   const contentLoader = createNetworkContentLoader(entry);
+  let inlinePacket;
   const finalizeEntry = ({
     responseContent = null,
     responseEncoding = ""
@@ -5974,9 +5986,25 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
     const packet = { capture: capturedRequest, events, loader, finished: snapshot == null,
       confirmedEmpty: request.bodySize === 0 && !capturedRequest.requestBodyIncomplete,
       textLength: request.postData?.text?.length || 0 };
-    row.packet = row.packet?.capture.capturePageId === capturePageId
+    // The replacement may stand for a split code point followed by more
+    // text. Only this entry's own complete read can repair the inline tail.
+    const before = inlinePacket?.capture.response;
+    const tail = inlinePacket?.inlineTail && responseContent?.codePointAt(before.body.length - 1);
+    const repairsTail = tail > 127 && tail !== 0xFFFD && (tail < 0xD800 || tail > 0xDFFF) &&
+      row.packet === inlinePacket && !responseCapture.encoding &&
+      before.contentSize > 0 && before.contentSize === responseCapture.contentSize &&
+      librarySourceBytes.get(responseCapture) === before.contentSize &&
+      responseContent.startsWith(before.body.slice(0, -1));
+    // Keep provenance on the internal packet, not in the exported body.
+    if (repairsTail) packet.inlineTail = { chars: before.body.length, repaired: true };
+    else if (needsAdobeLibraryContent && !responseCapture.encoding && !responseCapture.partialHarBody &&
+        responseCapture.capturedChars === responseCapture.originalChars &&
+        responseCapture.body?.endsWith("\uFFFD") && responseCapture.body === inlineResponseContent)
+      packet.inlineTail = { chars: responseCapture.body.length, repaired: false };
+    row.packet = !repairsTail && row.packet?.capture.capturePageId === capturePageId
       ? mergeNetworkPackets(row.packet, packet) : packet;
     publishNetworkObservations(observation);
+    return packet;
   };
 
   const url = String(entry.request?.url || "");
@@ -5986,7 +6014,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
   const inline = entry.response?.content;
   // Publish the physical request now. A late library read may refine
   // classification, but must not be a prerequisite for visibility/export.
-  finalizeEntry();
+  inlinePacket = finalizeEntry();
   if (!needsAdobeLibraryContent || !contentLoader) return;
 
   // Only the two observations of this reserved slot may share a read.
@@ -6009,15 +6037,17 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
       return;
     }
     const prior = state.capturedRequests.find(item => item.id === (row.displayId || requestGroupId));
-    if (prior && prior.capturePageId === capturePageId &&
+    if (prior && !inlinePacket?.inlineTail && prior.capturePageId === capturePageId &&
         librarySourceBytes.get(prior.response) >= Math.max(prior.response.contentSize, Number(inline?.size) || 0) &&
         !(typeof inline?.text === "string" && inline.text.length > prior.response.originalChars) &&
         (prior.request.status === Number(entry.response?.status) ||
           (snapshot != null && Number(entry.response?.status) === 0 && Number(entry.time) === 0))) {
       // The projection already combined metadata. Never persist a preview
       // borrowed from the other stream as evidence on this observation.
+      if (!librarySourceBytes.has(row.packet?.capture.response)) row.deferredLibraryRead = readLibrary;
       return;
     }
+    row.deferredLibraryRead = null;
     const read = contentLoader().then(({ content, encoding }) => {
       // A shorter callback can also arrive with a complete inline HAR body.
       // Compare only unencoded text from this very entry.
