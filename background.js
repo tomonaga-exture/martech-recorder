@@ -1,7 +1,11 @@
 const tabBuffers = new Map();
+// A tab can navigate while no panel is connected. Remember the top
+// document boundary even then; an iframe starting is not a navigation.
+const bufferDocuments = new Map();
 const activeTabs = new Set();
 const panelOwners = new Map();
 const MAX_BUFFERED_EVENTS = 1200;
+const FRAME_CHECK_LIMIT_MS = 500;
 
 function getBuffer(tabId) {
   if (!tabBuffers.has(tabId)) {
@@ -10,9 +14,66 @@ function getBuffer(tabId) {
   return tabBuffers.get(tabId);
 }
 
-function pushBufferedEvent(tabId, event) {
+// A reopened panel can request the buffer while a child is still replying.
+// Wait only during this handshake; a frame that has gone away must not
+// block replay. Expiry never assigns a visit without confirmation.
+function checkRestoredFrames(tabId, current) {
+  const pending = new Set();
+  for (const visit of current.byDocument.values()) {
+    if (visit.restoreSequence && visit.page === current.page - 1) pending.add(visit);
+  }
+  if (!pending.size) return;
+  current.pendingFrames = pending;
+  current.frameCheck = new Promise(resolve => {
+    const timer = setTimeout(finish, FRAME_CHECK_LIMIT_MS);
+    function finish() {
+      clearTimeout(timer);
+      current.confirmFrame = null;
+      resolve();
+    }
+    current.confirmFrame = () => {
+      if (!pending.size) finish();
+    };
+  });
+  // Cross-process children may already have announced their return.
+  // Ask the active bridges, not the set of past owners of a frameId.
+  try {
+    Promise.resolve(chrome.tabs.sendMessage(tabId, {
+      type: "mfr:check-restored-frames", topDocumentId: current.id, bufferPage: current.page
+    })).catch(() => {});
+  } catch {
+    // A disappearing tab must not interrupt the normal bridge reply.
+  }
+}
+
+function registerDocument({ tab, documentId, frameId }, restoreSequence) {
+  let current = bufferDocuments.get(tab.id);
+  const byDocument = current?.byDocument ?? new Map();
+  const restored = Number.isSafeInteger(restoreSequence) && restoreSequence > 0;
+  if (frameId === 0 && (!documentId || current?.id !== documentId)) {
+    current = { id: documentId, page: (current?.page ?? 0) + 1, byDocument };
+    bufferDocuments.set(tab.id, current);
+    if (restored && documentId) checkRestoredFrames(tab.id, current);
+  } else if (!current && restored) {
+    // A restarted worker can hear a restored child before any top frame.
+    current = { page: 0, byDocument };
+    bufferDocuments.set(tab.id, current);
+  }
+  if (!documentId || !current) return;
+  byDocument.delete(documentId);
+  byDocument.set(documentId, { page: current.page, restoreSequence: frameId > 0 && restored ? restoreSequence : 0 });
+  if (byDocument.size > MAX_BUFFERED_EVENTS) byDocument.delete(byDocument.keys().next().value);
+}
+
+function pushBufferedEvent(tabId, event, sender) {
   const buffer = getBuffer(tabId);
-  buffer.push(event);
+  const current = bufferDocuments.get(tabId);
+  // The old bridge may finish delivering after the next document starts.
+  // Only a previously identified document can override receipt order.
+  // Keep the visit object, not a lookup by documentId at replay time:
+  // only events between a child's return and its parent's can be pending.
+  const visit = current?.byDocument.get(sender.documentId) ?? { page: current?.page ?? 0 };
+  buffer.push({ event, visit });
   if (buffer.length > MAX_BUFFERED_EVENTS) {
     buffer.splice(0, buffer.length - MAX_BUFFERED_EVENTS);
   }
@@ -117,6 +178,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "mfr:bridge-started" && sender.tab?.id != null) {
+    registerDocument(sender, message.restoreSequence);
     const active = activeTabs.has(sender.tab.id);
     sendResponse({
       ok: true,
@@ -127,6 +189,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ? normalizeCaptureProbeId(panelOwners.get(sender.tab.id)?.captureProbeId)
         : ""
     });
+    return false;
+  }
+
+  if (message.type === "mfr:restored-frame" && sender.tab?.id != null) {
+    const current = bufferDocuments.get(sender.tab.id);
+    const visit = current?.byDocument.get(sender.documentId);
+    // Only a matching return in the same tab and the immediately preceding
+    // registration window can move. Delayed replies cannot move older visits.
+    if (sender.frameId > 0 && current?.id && current.id === message.topDocumentId &&
+        current.page === message.bufferPage && visit?.page === current.page - 1 &&
+        visit.restoreSequence && visit.restoreSequence === message.restoreSequence) {
+      visit.page = current.page;
+      visit.restoreSequence = 0;
+      current.pendingFrames?.delete(visit);
+      current.confirmFrame?.();
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message.type === "mfr:frame-left" && sender.tab?.id != null) {
+    const current = bufferDocuments.get(sender.tab.id);
+    const visit = current?.byDocument.get(sender.documentId);
+    if (sender.frameId > 0 && visit && visit.page === current.page &&
+        visit.restoreSequence === message.restoreSequence) visit.restoreSequence = 0;
+    sendResponse({ ok: true });
     return false;
   }
 
@@ -169,17 +257,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       receivedAt: Date.now()
     };
 
-    pushBufferedEvent(sender.tab.id, event);
+    pushBufferedEvent(sender.tab.id, event, sender);
     forwardToOwningPanel(event);
     sendResponse({ ok: true });
     return false;
   }
 
   if (message.type === "mfr:get-buffer" && Number.isInteger(message.tabId)) {
-    sendResponse({
-      ok: true,
-      events: [...getBuffer(message.tabId)]
+    const current = bufferDocuments.get(message.tabId);
+    const buffer = getBuffer(message.tabId);
+    const pending = current?.pendingFrames;
+    const wait = current?.confirmFrame && buffer.some(({ visit }) => pending.has(visit));
+    // Snapshot membership at request time, before new live inputs can evict
+    // an entry. Keep visit references for the outstanding confirmations.
+    const entries = wait ? buffer.slice() : buffer;
+    const reply = () => sendResponse({
+      ok: true, bufferPage: current?.page ?? 0,
+      events: tabBuffers.get(message.tabId) === buffer
+        ? entries.map(({ event, visit }) => ({
+          ...event, bufferPage: visit.page, frameVisitUnconfirmed: Boolean(pending?.has(visit))
+        })) : []
     });
+    if (wait) {
+      current.frameCheck.then(reply);
+      return true;
+    }
+    reply();
     return false;
   }
 
@@ -208,6 +311,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.tabs?.onRemoved?.addListener((tabId) => {
   tabBuffers.delete(tabId);
+  bufferDocuments.delete(tabId);
   activeTabs.delete(tabId);
   panelOwners.delete(tabId);
 });

@@ -2603,6 +2603,15 @@ h1 {
   border-color: var(--teal);
 }
 
+.detail-navigation > [data-aa-match-reason] {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted-strong);
+  background: var(--panel-strong);
+}
+
 .relation-section {
   padding: 12px;
   border: 1px solid rgb(72 213 181 / 20%);

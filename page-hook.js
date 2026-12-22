@@ -1274,6 +1274,12 @@
 
   function captureLimit(capture, reason, path, limit, originalSize) {
     capture.truncated = true;
+    // Diagnostics are capped, but every completely unread queue slot needs
+    // its identity for a later load snapshot. Store indices separately.
+    if (capture.eventType === "page-snapshot" && (reason === "characters" || reason === "nodes") &&
+        isCaptureInputRoot(capture.eventType, path)) {
+      (capture.unreadRoots ??= []).push(path);
+    }
     if (capture.reasons.length >= 50) return;
     const location = path.map((part) => typeof part === "number" ? `[${part}]` : String(part).slice(0, 80)).join(".").slice(0, 300);
     if (capture.reasons.some((item) => item.reason === reason && item.path === location)) return;
@@ -1507,6 +1513,14 @@
     const gtmCallerIds = caller && Object.getOwnPropertyDescriptor(caller, "gtmCallerIds")?.value;
     const adobeCallerKeys = caller && Object.getOwnPropertyDescriptor(caller, "adobeCallerKeys")?.value;
     const capturedPayload = serialize(payload, 0, "", new WeakSet(), capture, [], !hasInputEnvelope);
+    for (const path of capture.unreadRoots ?? []) {
+      const queue = capturedPayload.queues?.[path[1]];
+      const group = path.length === 4 ? queue : queue?.calls?.[path[3]];
+      if (Array.isArray(group?.items)) {
+        if (!Object.hasOwn(group, "omittedIndices")) group.omittedIndices = [];
+        group.omittedIndices.push(path.at(-1));
+      }
+    }
     return {
       source: SOURCE,
       direction: "page-to-extension",
@@ -2199,8 +2213,8 @@
   }
 
   function aaObserveBuild(instance) {
-    // Public API has no unsubscribe. Register once, keep no tracker or
-    // callback payload in the listener and go inert outside a monitored call.
+    // Public API has no unsubscribe. Register once; keep no tracker or
+    // payload in our listener and go inert outside a monitored call.
     const register = aaOwn(instance, "registerPreTrackCallback");
     if (typeof register !== "function" || aaObservers.has(instance)) return;
     const observer = { current: null };
@@ -2283,9 +2297,34 @@
     if (registration.includes(`.callbackWhenReadyToTrack(${path[1]},${path[1]}.${path[2]},[`)) return builder;
   }
 
+  // 2.6 has a different queue: after ID resolution the SDK drains callbacks
+  // via j(), which first checks readiness again, then replays track(overrides,
+  // snapshot). Recognize the actual call sites, not just the private names.
+  function aaLegacyQueue(s) {
+    if (aaOwn(s, "version") !== "2.6.0") return;
+    const track = aaOwn(s, "track");
+    const defer = aaOwn(s, "fb");
+    const drain = aaOwn(s, "j");
+    const register = aaOwn(s, "callbackWhenReadyToTrack");
+    if (track !== aaOwn(s, "t") ||
+        ![track, defer, drain, register].every(fn => typeof fn === "function")) return;
+    const code = fn => Function.prototype.toString.call(fn).replace(/\s/g, "");
+    if (code(track).includes("t.fb(e)||(i&&t.R(i)") &&
+        code(defer).includes("if(!t.isReadyToTrack())") &&
+        code(defer).includes("a.push(r),a.push(o),t.callbackWhenReadyToTrack(t,t.track,a)") &&
+        code(register).includes("t.o.push(r)") &&
+        code(drain).includes("if(t.isReadyToTrack()&&(t.kb(),t.o!=i))") &&
+        code(drain).endsWith("(e=t.o.shift()).pb.apply(e.qb,e.nb)}")) {
+      return { track, defer, drain, register };
+    }
+  }
+
   function aaPreparation(build, reg) {
-    if (build.reentered) return { preparation: "reentered" };
-    if (build.conflict) return { preparation: "conflict" };
+    if (build.reentered || build.conflict) {
+      return { preparation: build.reentered ? "reentered" : "conflict",
+        ...(build.uncertainTrack ? { uncertainTrack: true } : {}) };
+    }
+    if (build.uncertainTrack) return { preparation: "uncertain-track" };
     // If a site locked or replaced the readiness method, the nested-call
     // guard may have been bypassed. Keep the command but not its attribution.
     if (reg.readinessGuardRequired &&
@@ -2308,22 +2347,42 @@
       observer.current = null;
       try {
         const params = args[2];
-        const snapshot = aaOwn(params, "0");
-        if (!reg.builder || args[1] !== reg.builder || build.queued || build.count || receiver !== s ||
-            !Array.isArray(params) || params.length !== 1 || !snapshot ||
-            aaOwn(snapshot, "registerPreTrackCallback") !== aaOwn(s, "registerPreTrackCallback")) {
+        const first = aaOwn(params, "0");
+        const snapshot = aaOwn(params, "1");
+        const track = reg.methods.get("track");
+        const replay = reg.legacy && build.waitingForId && !build.reentered &&
+          reg.legacy.register === original && aaOwn(s, "fb") === reg.legacy.defer &&
+          track?.original === reg.legacy.track && track.proxy === args[1] &&
+          params?.length === 2 && snapshot && typeof snapshot === "object";
+        const modern = reg.builder && args[1] === reg.builder && params?.length === 1 && first &&
+          aaOwn(first, "registerPreTrackCallback") === aaOwn(s, "registerPreTrackCallback");
+        if ((!modern && !replay) || build.queued || build.count || receiver !== s || !Array.isArray(params)) {
           build.conflict = true;
         } else {
           build.queued = true;
           // Wrap just this registration. Don't modify the snapshot, inspect
           // its variables or retain it anywhere outside the SDK's own queue.
-          args[1] = new Proxy(reg.builder, {
+          // Legacy replay calls the original tracker once, not the recorder's
+          // API wrapper: the site made one call, even if the SDK had to wait.
+          args[1] = new Proxy(replay ? track.original : reg.builder, {
             apply(fn, owner, values) {
               const previous = observer.current;
               const outer = reg.invocation;
               const valid = active && aaInstances.get(s) === reg;
-              if (build.finished || owner !== s || values.length !== 1 || values[0] !== snapshot) {
+              if (build.finished || owner !== s || values.length !== (replay ? 2 : 1) ||
+                  values[0] !== first || (replay && values[1] !== snapshot)) {
                 build.conflict = true;
+              }
+              if (replay) {
+                // tl sets link metadata on the tracker before entering track.
+                // A different command resumed inside that call can consume
+                // the metadata. Don't assign either mixed Beacon.
+                if (reg.draining?.link) {
+                  reg.draining.conflict = true;
+                  build.conflict = true;
+                }
+                build.checked = false;
+                build.replaying = true;
               }
               observer.current = valid && !build.conflict ? build : null;
               reg.invocation = null;
@@ -2332,6 +2391,8 @@
               } finally {
                 reg.invocation = outer;
                 observer.current = previous;
+                if (replay && !build.checked) build.conflict = true;
+                build.replaying = false;
                 build.finished = true;
                 if (build.posted && valid && active && aaInstances.get(s) === reg) {
                   try {
@@ -2352,12 +2413,24 @@
     const link = method === "tl" || method === "trackLink";
     const observer = aaObservers.get(s);
     let message, skip, delegate, pending;
-    const build = { count: 0 };
+    const build = { count: 0, link, conflict: Boolean(reg.draining?.link) };
     try {
       // tl delegates to track. The SDK also calls track on ordinary DOM
       // clicks (even when no hit results) and for trackLight.
-      skip = !link && (aaOwn(s, "clickObject") || aaOwn(s, "lightProfileID"));
+      // When a 2.6 automatic click/trackLight is deferred, the original
+      // flags only survive on the SDK's restored snapshot, not the tracker.
+      const restored = reg.draining && method === "track" && args.length === 2 ? args[1] : null;
+      skip = !link && (aaOwn(s, "clickObject") || aaOwn(s, "lightProfileID") ||
+        aaOwn(restored, "clickObject") || aaOwn(restored, "lightProfileID"));
       delegate = !skip && reg.insideLink && method === "track";
+      // A tl reference saved before monitoring bypasses our tl proxy, but
+      // still sets these fields before entering track. We observed track,
+      // not the original call or its arguments. Do not infer a page view.
+      if (!skip && !delegate && !link &&
+          ["linkObject", "linkType", "linkName"].some(key =>
+            aaOwn(s, key) || aaOwn(restored, key) || aaOwn(args[0], key))) {
+        build.uncertainTrack = true;
+      }
       if (!skip && !delegate) message = aaInput(reg, method, args, link, trap);
       // In 2.27.0, track() may drain older callbackWhenReadyToTrack entries
       // even when the current hit aborts. Read only the known queue; calling
@@ -2371,6 +2444,13 @@
     }
     const parent = observer?.current;
     const outer = reg.invocation;
+    // The true tl -> track delegate returned above. An additional API call
+    // (including one from a plugin during replay) can overwrite or consume
+    // the same link fields. Preserve both records but attribute neither URL.
+    if (parent && (parent.link || parent.uncertainTrack || link || build.uncertainTrack)) {
+      parent.conflict = true;
+      build.conflict = true;
+    }
     const insideLink = reg.insideLink;
     build.id = message?.event.id;
     // An automatic click or trackLight inside a plugin is its own operation.
@@ -2389,7 +2469,7 @@
           reg.previous = aaState(s);
           reg.previousCommandId = build.id;
           if (active && message && aaInstances.get(s) === reg) {
-            const waiting = build.queued && !build.finished && !build.conflict && !build.reentered;
+            const waiting = build.queued && !build.finished && !build.conflict && !build.reentered && !build.uncertainTrack;
             Object.assign(message.event.payload, waiting ? { preparation: "queued" } : aaPreparation(build, reg));
             window.postMessage(message, "*");
             build.posted = true;
@@ -2424,6 +2504,40 @@
       reg.readinessGuardRequired = typeof aaOwn(s, "isReadyToTrack") === "function";
       aaInstances.set(s, reg);
       try { reg.builder = aaQueuedBuilder(s); } catch { /* Only synchronous matching is available. */ }
+      try { reg.legacy = aaLegacyQueue(s); } catch { /* Unknown queue: keep the reentry guard. */ }
+    }
+    if (reg.legacy && aaOwn(s, "j") === reg.legacy.drain) {
+      aaWrap(reg, "j", (fn, receiver, args) => {
+        // Nothing observed while draining prior work belongs to the surrounding
+        // command. Only a verified per-registration callback may restore it.
+        const observer = aaObservers.get(s);
+        const parent = observer?.current;
+        const outer = reg.invocation;
+        const draining = reg.draining;
+        const insideLink = reg.insideLink;
+        reg.insideLink = false;
+        const linkBuild = outer?.link ? outer : parent?.link ? parent : null;
+        reg.draining = linkBuild ?? draining ?? {};
+        // Even callbacks registered before recording or by automatic clicks
+        // can consume the outer tl()'s link fields. They have no aaQueue
+        // wrapper to report that collision. A nonempty queue is enough to
+        // make attribution unsafe, even when only one command is visible.
+        if (linkBuild) {
+          try {
+            const queue = aaOwn(s, "o");
+            if (queue != null && (!Array.isArray(queue) || aaOwn(queue, "length"))) linkBuild.conflict = true;
+          } catch { linkBuild.conflict = true; }
+        }
+        if (observer) observer.current = null;
+        reg.invocation = null;
+        try { return Reflect.apply(fn, receiver, args); }
+        finally {
+          reg.insideLink = insideLink;
+          reg.draining = draining;
+          reg.invocation = outer;
+          if (observer) observer.current = parent;
+        }
+      });
     }
     // Even an unrecognized SDK may drain older hits during a later command.
     // In that case suppress attribution but forward the callback unchanged.
@@ -2435,10 +2549,12 @@
     aaWrap(reg, "isReadyToTrack", (fn, receiver, args) => {
       const build = aaObservers.get(s)?.current;
       if (build) {
-        if (build.queued || build.checked) build.reentered = true;
+        if ((build.queued && !build.replaying) || build.checked) build.reentered = true;
         build.checked = true;
       }
-      return Reflect.apply(fn, receiver, args);
+      const ready = Reflect.apply(fn, receiver, args);
+      if (build && reg.legacy) build.waitingForId = ready === false;
+      return ready;
     });
     for (const method of ["t", "tl", "track", "trackLink"]) {
       aaWrap(reg, method, (fn, receiver, args, trap) => aaInvoke(reg, method, fn, receiver, args, trap));

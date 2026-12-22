@@ -18,7 +18,7 @@
           <div>
             <div class="brand-row">
               <h1>MarTech Flight Recorder</h1>
-              <span class="version-badge">MVP 0.2.6</span>
+              <span class="version-badge">MVP 0.2.7</span>
             </div>
             <p id="pageContext" class="page-context">対象ページを確認しています…</p>
           </div>
@@ -418,10 +418,10 @@
               <p>案件ごとの必須送信先や検査ルールをJSONで管理します。設定はこのChrome内だけに保存されます。</p>
             </div>
             <div class="rules-actions">
-              <button id="resetRulesButton" class="button button-ghost" type="button">
+              <button id="resetRulesButton" class="button button-ghost" type="button" disabled>
                 初期値へ戻す
               </button>
-              <button id="saveRulesButton" class="button button-primary" type="button">
+              <button id="saveRulesButton" class="button button-primary" type="button" disabled>
                 保存して再検査
               </button>
             </div>
@@ -429,7 +429,7 @@
           <div class="rules-layout">
             <div>
               <label for="rulesEditor" class="editor-label">Rules JSON</label>
-              <textarea id="rulesEditor" class="code-editor" spellcheck="false"></textarea>
+              <textarea id="rulesEditor" class="code-editor" spellcheck="false" readonly></textarea>
               <p id="rulesStatus" class="rules-status">JSONを編集して保存してください。</p>
             </div>
             <aside class="rules-help">
@@ -438,7 +438,11 @@
                 <dt>requiredFields</dt>
                 <dd>purchaseなどで必須にする共通フィールド</dd>
                 <dt>destinations</dt>
-                <dd>イベントごとの必須送信先</dd>
+                <dd>同じイベント・同じ種類のIDで確認する必須送信先。IDがない場合は判定しません。</dd>
+                <dt>purchaseWindowMs</dt>
+                <dd>必須送信先と媒体間の値を比較する時間幅（ミリ秒）。実行時刻が不明な既存Queueの復元入力は時間比較から外します。</dd>
+                <dt>events.purchase.allowGenericAliases</dt>
+                <dd>conversion・order・buy を名前だけで購入と扱う場合のみ true にし、対象名を purchase の aliases に指定します。既定は無効です。</dd>
                 <dt>duplicateWindowMs</dt>
                 <dd>重複候補として扱う時間幅</dd>
                 <dt>configurationDuplicateWindowMs</dt>

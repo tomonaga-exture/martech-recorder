@@ -63,7 +63,7 @@ import { gtmCallerPresentation } from "./lib/gtm-caller.js";
 import { buildAdobeCallerIndex, resolveAdobeCaller } from "./lib/adobe-tags-caller.js";
 import { extractRequestCallerEvidence, reconcileRequestCaller, resolveRequestCallerEvidence } from "./lib/request-caller.js";
 import { DETECTION_KNOWLEDGE } from "./lib/detection-rules.js";
-import { DEFAULT_RULES, validateEvents } from "./lib/validator.js";
+import { DEFAULT_RULES, assertValidRules, validateEvents } from "./lib/validator.js";
 import {
   MAX_RESPONSE_PREVIEW_CHARS,
   attachResponseContent,
@@ -120,6 +120,8 @@ const state = {
   capturedRequests: [],
   validatedEvents: [],
   pageNetworkLinks: [],
+  pageReplayPending: true,
+  unconfirmedFrameReplay: null,
   traceSources: [],
   traceEvents: [],
   traceTransactions: [],
@@ -495,8 +497,9 @@ function warningForOutput(item) {
   });
 }
 
-function addNormalizedEvents(events) {
+function addNormalizedEvents(events, { earlierVisit = false } = {}) {
   let changed = false;
+  let omittedSlots;
   for (const event of events) {
     if (!event) {
       continue;
@@ -512,13 +515,31 @@ function addNormalizedEvents(events) {
               row.context.queueOccurrenceId === occurrenceId);
             if (index !== -1) {
               const old = state.rawEvents[index];
-              state.rawEvents[index] = { ...event, id: old.id, capturePageId: old.capturePageId };
+              // On a BFCache return, a new snapshot can still contain a
+              // push that the worker recorded during an earlier visit.
+              state.rawEvents[index] = { ...event, id: old.id,
+                capturePageId: earlierVisit ? event.capturePageId : old.capturePageId };
+              changed = true;
+            }
+          } else if (state.hasOmittedSlots && !event.context.captureTruncation?.truncated) {
+            // A later snapshot may fill an empty placeholder, never overwrite
+            // actual arguments. Keep the original warning to veto inferred links.
+            omittedSlots ??= new Map(state.rawEvents.flatMap((row, i) =>
+              row.context?.omittedQueueInput ? [[row.context.queueOccurrenceId, i]] : []));
+            const index = omittedSlots.get(occurrenceId);
+            const old = state.rawEvents[index];
+            if (old?.context?.omittedQueueInput && old.context.historical &&
+                old.capturePageId === event.capturePageId && old.timestamp <= event.timestamp) {
+              state.rawEvents[index] = { ...event, id: old.id, context: { ...event.context,
+                captureTruncation: old.context.captureTruncation, recoveredQueueInput: true,
+                initialSnapshotAt: old.timestamp } };
               changed = true;
             }
           }
           continue;
         }
         state.seenPageOccurrenceIds.add(occurrenceId);
+        if (event.context.omittedQueueInput) state.hasOmittedSlots = true;
       } else {
         // Never use content equality to discard a known queue occurrence.
         const fingerprint = pageEventFingerprint(event);
@@ -555,9 +576,10 @@ function rawPageEventKey(rawEvent) {
   return `${rawEvent.sessionId || "unknown-document"}|${rawEvent.id}`;
 }
 
-function ingestRawPageEvent(rawEvent, { capturePageId = state.capturePageId } = {}) {
+function ingestRawPageEvent(rawEvent, { capturePageId = state.capturePageId, earlierVisit = false } = {}) {
   const documentId = rawEvent?.sessionId;
-  if (documentId) {
+  // An earlier visit to this same document must not claim its live scope.
+  if (documentId && !earlierVisit) {
     if (state.documentCapturePageIds.has(documentId)) {
       capturePageId = state.documentCapturePageIds.get(documentId);
     } else {
@@ -594,6 +616,39 @@ function ingestRawPageEvent(rawEvent, { capturePageId = state.capturePageId } = 
     return;
   }
   const events = parsePageEvent(rawEvent).map((event) => ({ ...event, capturePageId }));
+  // A snapshot or push already observed when Clear was pressed can still
+  // be in transit. Keep slot identities so load cannot revive those calls.
+  if (["page-snapshot", "queue-push"].includes(rawEvent.eventType) && state.manualClearAt &&
+      (rawEvent.timestamp < state.manualClearAt ||
+       (rawEvent.timestamp === state.manualClearAt && state.clearedProbeId &&
+        rawEvent.payload?.captureProbeId === state.clearedProbeId))) {
+    const replays = new Set();
+    for (const event of events) {
+      const slot = event.context?.queueOccurrenceId;
+      if (!slot) continue;
+      if (state.seenPageOccurrenceIds.has(slot)) replays.add(slot);
+      state.seenPageOccurrenceIds.add(slot);
+    }
+    // A newer snapshot can arrive first on another delivery channel.
+    // Never remove a live input or match on the value of the command.
+    if (replays.size) {
+      const keep = state.rawEvents.filter(row =>
+        !row.context?.historical || !replays.has(row.context.queueOccurrenceId));
+      if (keep.length !== state.rawEvents.length) {
+        state.rawEvents = keep;
+        scheduleRecalculate();
+      }
+    }
+    return;
+  }
+  if (state.clearBeforeActivation && rawEvent.eventType === "page-snapshot" &&
+      (rawEvent.frameId ?? 0) === 0 && rawEvent.isTopFrame === true &&
+      ["recording-activated", "recording-confirmed"].includes(rawEvent.payload?.reason)) {
+    // The site's queue was first observed AFTER Clear. Keep its contents,
+    // but don't place calls of unknown age against new sends.
+    state.clearBeforeActivation = false;
+    for (const event of events) event.context.unknownAcrossClear = true;
+  }
   // Clearing the panel doesn't restart the SDK monitor. Only describe a
   // comparison when its exact preceding command is still in this recording.
   const previous = rawEvent.payload?.previousCommandId;
@@ -608,7 +663,7 @@ function ingestRawPageEvent(rawEvent, { capturePageId = state.capturePageId } = 
     }
   }
   invalidateGoogleRoutingSettings(events);
-  addNormalizedEvents(events);
+  addNormalizedEvents(events, { earlierVisit });
 }
 
 function invalidateGoogleRoutingSettings(events) {
@@ -684,11 +739,19 @@ function requestGoogleRoutingSettings(request, events) {
 }
 
 function recalculateBrowserTraceLinks() {
+  let pendingEdgeRead = false;
   const capturedRequests = state.capturedRequests.map((request) => {
     // A known short HAR must not authorize XDM fallback before the tab
     // opens, or supply an ID from a syntactically valid response prefix.
-    const correlationRequestIds = request.response?.partialHarBody ? [null] :
-      previewEdgeIds.get(request.response) ?? adobeEdgeCorrelationRequestIds.get(request.id);
+    const retained = previewEdgeIds.get(request.response) ?? adobeEdgeCorrelationRequestIds.get(request.id);
+    // Correlation reads, unlike preview reads, leave availability unchanged.
+    // [] means a completed read without an ID; it still permits XDM fallback.
+    const awaitingEdgeId = !retained && request.response?.availability === "not-loaded" &&
+      responseContentLoaders.has(request.id) && isAdobeEdgeTransportUrl(request.request?.url);
+    if (request.request?.method === "POST" &&
+        (request.response?.availability === "loading" || adobeEdgeCorrelationLoads.has(request.id)) &&
+        isAdobeEdgeTransportUrl(request.request.url)) pendingEdgeRead = true;
+    const correlationRequestIds = request.response?.partialHarBody || awaitingEdgeId ? [null] : retained;
     if (!correlationRequestIds) {
       return request;
     }
@@ -700,12 +763,18 @@ function recalculateBrowserTraceLinks() {
       }
     };
   });
-  const assuranceLinks = correlateAssuranceToBrowser({
+  let assuranceLinks = correlateAssuranceToBrowser({
     transactions: state.traceTransactions.filter((transaction) =>
       transaction.kind !== "sgtm-preview"
     ),
     capturedRequests
   });
+  // Even a different XDM event may return the same requestId. While a
+  // preview or private read is pending, keep only still-valid prior links.
+  if (pendingEdgeRead) {
+    const previous = new Map(state.browserTraceLinks.map(link => [link.id, link.relationType]));
+    assuranceLinks = assuranceLinks.filter(link => previous.get(link.id) === link.relationType);
+  }
   const sgtmCorrelation = correlateSgtmToBrowserWithDiagnostics({
     transactions: state.traceTransactions,
     capturedRequests,
@@ -736,6 +805,20 @@ function adobeIndexFor(events) {
   return adobeIndexCache.get(events);
 }
 
+function pageLinksForTimeline(events) {
+  // Live inputs can arrive while the worker still has a competing iframe
+  // call in its buffer. Never publish a provisional link during startup.
+  if (state.pageReplayPending) return [];
+  const links = correlatePageInputsToNetwork(events);
+  const guard = state.unconfirmedFrameReplay;
+  if (!guard || !links.length) return links;
+  // A missing iframe competitor can make a parent input look unique.
+  // Veto after correlation so this never promotes a different candidate.
+  const affected = new Set(events.filter(event => event.stage === "page" &&
+    event.capturePageId === guard.page).map(event => event.id));
+  return links.filter(link => !affected.has(link.pageEventId));
+}
+
 function recalculate(live = false) {
   if (recalculateTimer !== null) {
     clearTimeout(recalculateTimer);
@@ -753,7 +836,7 @@ function recalculate(live = false) {
     }
   }
   state.validatedEvents = result.events;
-  state.pageNetworkLinks = correlatePageInputsToNetwork(result.events);
+  state.pageNetworkLinks = pageLinksForTimeline(result.events);
   recalculateBrowserTraceLinks();
   state.warnings = result.warnings;
   state.summary = result.summary;
@@ -991,6 +1074,7 @@ function filteredEvents() {
           ? "推定位置に表示" : "",
         observation.recovered ? "復元 推定位置 取得時刻 実行時刻不明" : "",
         event.request?.status ? `HTTP ${event.request.status}` : "",
+        event.request?.networkError ? `通信エラー ${event.request.networkError}` : "",
         severity ? `${severityLabel(severity)} ${event.warnings.length}` : ""
       ].join(" ").toLowerCase();
       if (!haystack.includes(query)) {
@@ -1293,7 +1377,7 @@ function renderTimeline(live = false) {
           ${severity
             ? `<span class="finding-indicator ${severity}" title="HTTP statusとは別の検出事項: ${escapeHtml(severityLabel(severity))} ${event.warnings.length}件"><span class="issue-dot ${severity}" aria-hidden="true"></span><span>${escapeHtml(severityLabel(severity))} ${event.warnings.length}</span></span>`
             : ""}
-          ${status ? `<span class="http-status ${httpStatusClass(status)}">HTTP ${status}</span>` : ""}
+          ${event.request?.networkError || status ? renderHttpBadge(event.request) : ""}
         </span>
       </div>
     `;
@@ -1310,7 +1394,7 @@ function renderTimeline(live = false) {
           const pos = positions.get(event);
           add(event.id, [
             event.warnings.length, highestSeverity(event.warnings), relations.get(event.id), hasCandidate(event),
-            event.request?.status, event.context?.pendingHar, event.context?.unpairedHar,
+            event.request?.status, event.request?.networkError, event.context?.pendingHar, event.context?.unpairedHar,
             event.context?.historical, event.context?.rawPageEventId,
             route?.confidence, route?.label, route?.evidence, state.timelineOrderMode,
             pos?.kind, pos?.at, pos?.hitAt, state.validatedEvents[pos?.hitIndex]?.id
@@ -1602,6 +1686,12 @@ function mountDetailNavigation(root, id, groups = []) {
     button.classList.add("button-compact");
     nav.append(button);
   }
+  // Keep a pending/ambiguous Beacon in the same slot as the link it replaces.
+  const pending = root.querySelector("[data-aa-match-reason]");
+  if (pending) {
+    nav.append(pending);
+    nav.setAttribute("aria-label", "対応する送信");
+  }
   if (nav.childElementCount) placeDetailNavigation(root, nav);
   if (root.dataset.navigationId !== id) {
     root.dataset.navigationId = id;
@@ -1788,6 +1878,7 @@ function filteredRequests() {
       group.request.method,
       group.request.status,
       group.request.status ? `HTTP ${group.request.status}` : "",
+      group.request.networkError ? `通信エラー ${group.request.networkError}` : "",
       group.events.length === 0 ? "未分類endpoint" : "",
       parts.host,
       parts.path,
@@ -1806,6 +1897,21 @@ function filteredRequests() {
     ].join(" ").toLowerCase();
     return haystack.includes(query);
   });
+}
+
+function renderHttpBadge(request) {
+  const status = Number(request.status) || 0;
+  const label = status ? `HTTP ${status}` : "";
+  if (request.networkError) {
+    return `<span class="http-status bad" title="${escapeHtml(request.networkError)}">${label ? label + " · " : ""}通信エラー</span>`;
+  }
+  return `<span class="http-status ${httpStatusClass(status)}">${label || "—"}</span>`;
+}
+
+function networkErrorNote(request) {
+  if (!request?.networkError) return "";
+  const reason = request.networkError === "UNKNOWN" ? "理由未特定" : request.networkError;
+  return `<p class="response-preview-note">通信エラー：${escapeHtml(reason)}。応答の受信完了は確認できません。送信先での処理結果は判断できません。</p>`;
 }
 
 function renderRequests() {
@@ -1832,7 +1938,6 @@ function renderRequests() {
     const platforms = requestPlatforms(group);
     const meanings = requestMeaningSummaries(group);
     const selected = state.selectedRequestGroupId === group.id;
-    const status = Number(group.request.status) || 0;
     const relatedPageInputCount = pageInputs.get(group.id)?.size || 0;
     const relatedTraceCount = traces.get(group.id)?.size || 0;
     return `
@@ -1882,7 +1987,7 @@ function renderRequests() {
           </span>
         </span>
         <span class="request-result">
-          <span class="http-status ${httpStatusClass(status)}">${status ? `HTTP ${status}` : "—"}</span>
+          ${renderHttpBadge(group.request)}
           <span>${Math.round(group.request.duration || 0)}ms</span>
         </span>
       </button>
@@ -2026,6 +2131,7 @@ function filteredTraceTransactions() {
     const source = traceSourceFor(transaction.sourceId);
     const haystack = [
       source?.fileName,
+      transaction.kind === "sgtm-preview" ? "sGTM" : "AEP Edge",
       transaction.requestKey,
       ...traceServiceLabels(transaction),
       transaction.eventName,
@@ -2216,7 +2322,8 @@ function sgtmCoreHitRows(hit = {}) {
     items: "Items"
   };
   return Object.entries(labels).flatMap(([name, label]) => {
-    const value = hit[name];
+    const value = name === "destinationId" && hit.destinationConflict
+      ? "送信先IDの重複・競合のため判定保留（Query／Body参照）" : hit[name];
     if (
       value == null ||
       value === "" ||
@@ -3239,6 +3346,14 @@ function renderTraces() {
   renderTraceSources();
   const transactions = filteredTraceTransactions();
   elements.emptyTraces.classList.toggle("hidden", transactions.length > 0);
+  if (!transactions.length) {
+    const filtered = state.traceTransactions.length > 0;
+    elements.emptyTraces.querySelector("h2").textContent = filtered
+      ? "検索に一致する取引はありません" : "Downstream traceはまだありません";
+    elements.emptyTraces.querySelector("p").textContent = filtered
+      ? `読み込み済みの${state.traceTransactions.length}件を表示するには検索欄を空にしてください。`
+      : "Assurance JSONまたはsGTM PreviewのTag Assistant JSONを読み込んでください。";
+  }
   const linked = new Set(state.browserTraceLinks.map(link => link.transactionId));
   const diagnostics = new Map(state.browserTraceDiagnostics.map(item => [item.transactionId, item.label]));
   let eventsById;
@@ -3444,7 +3559,9 @@ function renderResponseBody(response, group) {
   }
   const body = displayedResponseBody(response, group);
   return `
-    ${response.partialHarBody
+    ${response.networkError
+      ? `<p class="response-preview-note">通信エラーのため全文かどうかは不明です。取得できた先頭 ${response.capturedChars.toLocaleString()} 文字を表示します。</p>`
+      : response.partialHarBody
       ? `<p class="response-preview-note">通信履歴では受信途中の可能性があります。取得できた先頭 ${response.capturedChars.toLocaleString()} 文字を表示します。</p>`
       : response.possiblePartial
       ? `<p class="response-preview-note">記録サイズより短い本文です。取得できた先頭 ${response.capturedChars.toLocaleString()} 文字を表示します。全文はNetworkで確認してください。</p>`
@@ -3583,12 +3700,12 @@ function renderAppMeasurementSource(event, report = false) {
       <button type="button" class="button button-ghost button-compact" data-open-request-page="${escapeHtml(page.id)}">命令時の引数・変数を見る →</button>
     </section>`;
   }
-  return `<section class="detail-section appmeasurement-source">
+  return `${pair
+      ? `<button type="button" class="button button-ghost button-compact" data-open-aa-beacon="${escapeHtml(pair.beacon.id)}">解析タイムラインで対応するBeaconを見る →</button>`
+      : `<p class="detail-section-description" data-aa-match-reason><strong>対応するBeacon：未特定</strong>　${escapeHtml(reason)} 未送信を意味しません。</p>`}
+  <section class="detail-section appmeasurement-source">
     <h3>ページURL・参照元</h3>
     ${appMeasurementValues(sanitizeOutputValue(event.payload))}
-    ${pair
-      ? `<button type="button" class="button button-ghost button-compact" data-open-aa-beacon="${escapeHtml(pair.beacon.id)}">解析タイムラインで対応するBeaconを見る →</button>`
-      : `<p class="detail-section-description"><strong>対応するBeacon：未特定</strong>　${escapeHtml(reason)}</p>`}
   </section>`;
 }
 
@@ -3616,6 +3733,7 @@ function renderTimelinePayload(event, displayedPayload, displayedPageInputCall, 
     <section class="detail-section timeline-payload-section">
       <h3>${title} — ${valueVisibilitySummary()}</h3>
       ${event.context?.requestBodyNote ? `<p class="response-preview-note">${escapeHtml(event.context.requestBodyNote)}</p>` : ""}
+      ${event.context?.destinationNote ? `<p class="response-preview-note">${escapeHtml(event.context.destinationNote)}</p>` : ""}
       ${event.platform === "ga4" && event.context?.requestEventCount > 1
         ? `<p class="detail-section-description">同じHTTP内のイベント ${event.context.requestEventIndex + 1} / ${event.context.requestEventCount}。Queryは共通、Bodyは選択したイベントの行です。</p>` : ""}
       <div class="request-response-tabs" role="tablist" aria-label="解析項目の表示">
@@ -3668,6 +3786,7 @@ function renderRequestPane(displayedUrl, parts, displayedBody, group) {
       ${group.unpairedHar ? '<p class="response-preview-note">履歴と完了通知の対応が不明です。この履歴は別の観測として保持し、独立した送信とは断定しません。</p>' : ""}
       ${group.parseFailed ? '<p class="response-preview-note">媒体の解析に失敗しました。取得できたHTTP情報を表示します。</p>' : ""}
       ${group.requestBodyNote ? `<p class="response-preview-note">${escapeHtml(group.requestBodyNote)}</p>` : ""}
+      ${group.destinationNote ? `<p class="response-preview-note">${escapeHtml(group.destinationNote)}</p>` : ""}
       <pre class="code-block request-url-block">${escapeHtml(displayedUrl)}</pre>
     </section>
 
@@ -3809,6 +3928,7 @@ function drawRequestDetail(requests) {
         <span>${escapeHtml(parts.host || "unknown host")}</span>
       </h2>
       <p class="detail-subtitle">${escapeHtml(parts.path || "/")}</p>
+      ${networkErrorNote(group.request)}
       ${meanings.length > 0
         ? `
           <div class="request-meaning-detail-list">
@@ -3891,8 +4011,9 @@ function drawRequestDetail(requests) {
             ${relatedTraceTransactions.map((transaction) => {
               const origin = traceOriginPresentation(transaction);
               const traceLink = browserTraceLinkForTransaction(transaction.id);
-              const deltaMs = Number(traceLink?.deltaMs);
-              const responseRemainderMs = Number(group.request.duration) - deltaMs;
+              const deltaMs = traceLink?.deltaMs;
+              const responseRemainderMs = !group.request.networkError && group.request.status > 0 &&
+                Number.isFinite(group.request.duration) ? group.request.duration - deltaMs : null;
               const sgtmTiming = transaction.kind === "sgtm-preview" &&
                 Number.isFinite(deltaMs) &&
                 deltaMs >= 0
@@ -3983,6 +4104,9 @@ function drawRequestDetail(requests) {
 
 function renderCaptureTruncationNotice(event) {
   if (!event.context?.captureTruncation?.truncated) return "";
+  if (event.context.recoveredQueueInput) {
+    return '<section class="detail-section capture-limit-notice"><h3>既存Queueを再取得</h3><p>初回は取得上限で引数を読み取れなかったため、同じQueue項目を後から読み取った値です。実行時の値とは限らないため送信との照合は保留します。</p></section>';
+  }
   const capture = sanitizeOutputValue({ payload: event.payload, capture: event.context.captureTruncation }).capture;
   const labels = { depth: "入れ子の深さ", array: "配列の要素数", object: "オブジェクトの項目数", nodes: "取得データ量", characters: "取得文字量", string: "文字列の長さ", circular: "循環参照", unreadable: "読み取れない値" };
   const reasons = Array.isArray(capture.reasons) ? capture.reasons : [];
@@ -4042,7 +4166,7 @@ function drawEventDetail() {
 
   const status = event.request?.status || "";
   const requestLabel = event.request
-    ? `${event.request.method} · ${status || "応答待ち"} · ${Math.round(event.request.duration)}ms`
+    ? `${event.request.method} · ${status || (event.request.networkError ? "HTTP status未取得" : "応答待ち")} · ${Math.round(event.request.duration)}ms`
     : `ページ内入力 · ${event.source}`;
   const findings = event.warnings.length > 0
     ? event.warnings.map((rawItem) => {
@@ -4286,6 +4410,7 @@ function drawEventDetail() {
       </div>
       <h2 class="detail-title">${escapeHtml(displayedEventName(event))}</h2>
       <p class="detail-subtitle">${escapeHtml(requestLabel)}</p>
+      ${networkErrorNote(event.request)}
       ${timingPosition ? recoveredTimingDetails(event, timingPosition, placementHitName(timingPosition)) :
         event.stage === "page" ? `<p class="detail-section-description">${escapeHtml(placementDescription(event, timingPosition, state.timelineOrderMode, formatTime))}</p>` : ""}
     </header>
@@ -4637,6 +4762,9 @@ function switchTab(tabName) {
 
 function clearSession({ notify = true, navigation = false } = {}) {
   captureGeneration += 1;
+  state.manualClearAt = navigation ? 0 : Date.now();
+  state.clearedProbeId = navigation ? "" : pageCaptureProbeId;
+  state.clearBeforeActivation = !navigation && !state.confirmedPageSession;
   resetRenderedRecords();
   resetWebGtmPreview();
   cancelSgtmImport();
@@ -4647,6 +4775,8 @@ function clearSession({ notify = true, navigation = false } = {}) {
   state.capturedRequests = [];
   state.validatedEvents = [];
   state.pageNetworkLinks = [];
+  state.pageReplayPending = false;
+  state.unconfirmedFrameReplay = null;
   state.traceSources = [];
   state.traceEvents = [];
   state.traceTransactions = [];
@@ -4666,6 +4796,7 @@ function clearSession({ notify = true, navigation = false } = {}) {
   elements.platformFilter.value = "all";
   elements.traceSearchInput.value = "";
   state.seenRawPageEventIds.clear();
+  state.hasOmittedSlots = false;
   state.pendingNavigationInputs = null;
   state.startupAppMeasurementUpdates = null;
   state.seenLivePageFingerprintCounts.clear();
@@ -4825,9 +4956,11 @@ function buildExportData({ sgtmFailureSummaries, sgtmSuppressionSummaries } = {}
       body: group.rawBody,
       requestBodyFormat: group.requestBodyFormat,
       ...(group.requestBodyNote ? { requestBodyNote: group.requestBodyNote } : {}),
+      ...(group.destinationConflict ? { destinationConflict: true, destinationNote: group.destinationNote } : {}),
       ...(group.requestBodyIncomplete ? { requestBodyIncomplete: true } : {}),
       ...(group.unpairedHar ? { unpairedHar: true } : {}),
-      ...(group.pendingHar ? { pendingHar: true } : {}),
+      // Explicit false distinguishes terminal status=0 from legacy HAR snapshots.
+      pendingHar: Boolean(group.pendingHar),
       ...(group.parseFailed ? { parseFailed: true } : {}),
       response: responseForOutput(group.pendingHar && group.response && group.response.body == null
         ? { ...group.response, availability: "pending" } : group.response, group),
@@ -4894,7 +5027,7 @@ function buildExportData({ sgtmFailureSummaries, sgtmSuppressionSummaries } = {}
   const browserTraceDiagnostics = traceReferences(state.browserTraceDiagnostics);
   return {
     format: "martech-flight-recorder-session",
-    version: "0.2.5",
+    version: globalThis.chrome?.runtime?.getManifest?.().version ?? "unknown",
     personalDataMasked: state.maskPersonalData,
     secretsMasked: state.maskSecrets,
     preserveLog: state.preserveLog,
@@ -4965,22 +5098,7 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
       return String(value);
     }
   };
-  const reportValuePresent = (value) =>
-    value !== undefined &&
-    value !== null &&
-    value !== "" &&
-    !(Array.isArray(value) && value.length === 0);
-  const reportHitRows = (hit = {}) => [
-    ["eventName", "Event", hit.eventName],
-    ["destinationId", "Destination ID", hit.destinationId],
-    ["eventId", "Event ID / Deduplication ID", hit.eventId],
-    ["eventSnippetId", "Event Snippet ID", hit.eventSnippetId],
-    ["transactionId", "Transaction / Order ID", hit.transactionId],
-    ["conversionLabel", "Conversion Label", hit.conversionLabel],
-    ["value", "Value", hit.value],
-    ["currency", "Currency", hit.currency],
-    ["items", "Items", hit.items]
-  ].filter(([, , value]) => reportValuePresent(value));
+  const reportHitRows = hit => sgtmCoreHitRows(hit).map(({ name, label, value }) => [name, label, value]);
   const reportSgtmOutbound = (outbound, index, total, prefix, events) => {
     const request = outbound?.request || {};
     const response = outbound?.response || {};
@@ -5292,8 +5410,8 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
     <tr>
       <td>${escapeHtml(timelineTimeLabel(event, reportPositions.get(event), data.events))}${reportPositions.has(event) ? `<br><small>${escapeHtml(placementDescription(event, reportPositions.get(event), state.timelineOrderMode, formatTime, placementHitName(reportPositions.get(event), data.events)))}</small>` : ""}</td>
       <td>${escapeHtml(event.platformLabel)}${event.context?.requestRoute ? `<br><strong>${escapeHtml(event.context.requestRoute.label)}</strong><br><small>${escapeHtml(event.context.requestRoute.evidence)}</small>` : ""}</td>
-      <td>${escapeHtml(eventStagePresentation(event).label)}${event.platform === "adobe_analytics_appmeasurement" && eventRole(event) ? `<br>${escapeHtml(eventRole(event).label)}` : ""}${renderInputCallPath(event, true)}${renderAppMeasurementSource(event, true)}</td>
-      <td><strong>${escapeHtml(event.eventName)}</strong>${event.context?.unpairedHar ? "<br><strong>履歴・対応未確定（この行が別の送信かは不明）</strong>" : event.context?.pendingHar ? "<br><small>完了前の履歴</small>" : ""}${event.context?.requestBodyNote ? "<br><small>" + escapeHtml(event.context.requestBodyNote) + "</small>" : ""}${event.context?.captureTruncation?.truncated ? "<br><small>取得時に一部省略（保存JSONに省略理由あり）</small>" : ""}</td>
+      <td>${escapeHtml(eventStagePresentation(event).label)}${event.platform === "adobe_analytics_appmeasurement" && eventRole(event) ? `<br>${escapeHtml(eventRole(event).label)}` : ""}${networkErrorNote(event.request)}${renderInputCallPath(event, true)}${renderAppMeasurementSource(event, true)}</td>
+      <td><strong>${escapeHtml(event.eventName)}</strong>${event.context?.unpairedHar ? "<br><strong>履歴・対応未確定（この行が別の送信かは不明）</strong>" : event.context?.pendingHar ? "<br><small>完了前の履歴</small>" : ""}${event.context?.requestBodyNote ? "<br><small>" + escapeHtml(event.context.requestBodyNote) + "</small>" : ""}${event.context?.destinationNote ? "<br><small>" + escapeHtml(event.context.destinationNote) + "</small>" : ""}${event.context?.captureTruncation?.truncated ? "<br><small>取得時に一部省略（保存JSONに省略理由あり）</small>" : ""}</td>
       <td>${escapeHtml(event.value ?? "—")}</td>
       <td>${escapeHtml(event.currency || "—")}</td>
       <td>${event.warnings?.length || 0}</td>
@@ -5381,18 +5499,56 @@ function reportHtml(data, { sgtmFailureSummaries = [], sgtmSuppressionSummaries 
 }
 
 async function loadRules() {
-  const stored = await chrome.storage.local.get("mfrRules");
-  if (stored.mfrRules && typeof stored.mfrRules === "object") {
-    state.rules = stored.mfrRules;
-  }
   elements.rulesEditor.value = JSON.stringify(state.rules, null, 2);
+  try {
+    const { mfrRules } = await chrome.storage.local.get("mfrRules");
+    if (mfrRules === undefined) return;
+    // Keep an invalid legacy configuration editable, but never run it or
+    // overwrite storage until the user explicitly saves or resets.
+    elements.rulesEditor.value = JSON.stringify(mfrRules, null, 2);
+    assertValidRules(mfrRules);
+    state.rules = mfrRules;
+  } catch (error) {
+    elements.rulesStatus.textContent = `保存済みルールを適用できないため、初期ルールで検査します: ${error.message}`;
+    elements.rulesStatus.className = "rules-status error";
+  } finally {
+    // The HTML starts locked so a delayed initial read cannot overwrite edits.
+    elements.saveRulesButton.disabled = elements.resetRulesButton.disabled = false;
+    elements.rulesEditor.readOnly = false;
+  }
+}
+
+async function saveRules(reset) {
+  if (elements.saveRulesButton.disabled) return;
+  elements.saveRulesButton.disabled = elements.resetRulesButton.disabled = true;
+  elements.rulesEditor.readOnly = true;
+  try {
+    const next = reset ? structuredClone(DEFAULT_RULES) : JSON.parse(elements.rulesEditor.value);
+    assertValidRules(next);
+    const formatted = JSON.stringify(next, null, 2);
+    await chrome.storage.local.set({ mfrRules: next });
+    state.rules = next;
+    elements.rulesEditor.value = formatted;
+  } catch (error) {
+    elements.rulesStatus.textContent = `保存できません: ${error.message}`;
+    elements.rulesStatus.className = "rules-status error";
+    return;
+  } finally {
+    elements.saveRulesButton.disabled = elements.resetRulesButton.disabled = false;
+    elements.rulesEditor.readOnly = false;
+  }
+  recalculate();
+  elements.rulesStatus.textContent = reset ? "初期ルールへ戻しました。" : "保存しました。現在のセッションを再検査しました。";
+  elements.rulesStatus.className = "rules-status success";
+  if (!reset) showToast("Team rulesを保存しました。");
 }
 
 async function loadRecordingPreferences() {
   try {
     const stored = await chrome.storage.local.get(["mfrPreserveLog", "mfrDetailLinkPosition"]);
-    state.preserveLog = stored.mfrPreserveLog === true;
-    state.detailLinkPosition = stored.mfrDetailLinkPosition === "bottom" ? "bottom" : "top";
+    // A click during the initial read supersedes only the setting it changed.
+    if (!state.preserveLogEdited) state.preserveLog = stored.mfrPreserveLog === true;
+    if (!state.detailPositionEdited) state.detailLinkPosition = stored.mfrDetailLinkPosition === "bottom" ? "bottom" : "top";
   } catch {
     // A storage failure should not prevent capturing the inspected page.
   }
@@ -5403,26 +5559,53 @@ async function loadRecordingPreferences() {
 async function loadBufferedEvents() {
   const generation = captureGeneration;
   const capturePageId = state.capturePageId;
+  state.pageReplayPending = true;
   const response = await chrome.runtime.sendMessage({
     type: "mfr:get-buffer",
     tabId
   }).catch(() => null);
   if (generation !== captureGeneration) return;
+  if (response?.events?.some(event => event.frameVisitUnconfirmed && event.frameId > 0 &&
+      event.eventType === "alloy-command")) {
+    state.unconfirmedFrameReplay = { page: capturePageId };
+    showToast("iframeの復帰が未確認のため、このページのWeb SDK入力とHTTPの照合を保留しました。", "warning");
+  }
+  // BFCache reuses sessionId. Only isolate a prior visit if we actually
+  // saw this same document again. A different document starting in the
+  // worker can precede onNavigated and is not evidence of a return.
+  const latestVisit = new Map();
+  if (state.preserveLog) {
+    for (const { sessionId, bufferPage } of response?.events || []) {
+      if (sessionId && Number.isInteger(bufferPage)) {
+        latestVisit.set(sessionId, Math.max(latestVisit.get(sessionId) ?? 0, bufferPage));
+      }
+    }
+  }
   for (const rawEvent of response?.events || []) {
-    ingestRawPageEvent(rawEvent, { capturePageId });
+    const previous = Number.isInteger(response.bufferPage) &&
+      Number.isInteger(rawEvent.bufferPage) && rawEvent.bufferPage < response.bufferPage;
+    if (previous && !state.preserveLog) continue;
+    // A previous document restored from the worker is not evidence for
+    // HTTPs captured on the page where the panel was reopened.
+    const earlierVisit = previous && rawEvent.bufferPage < latestVisit.get(rawEvent.sessionId);
+    ingestRawPageEvent(rawEvent, { earlierVisit, capturePageId: previous
+      ? `buffer:${capturePageId}:${rawEvent.bufferPage}` : capturePageId });
   }
   const earlyUpdates = state.startupAppMeasurementUpdates;
   state.startupAppMeasurementUpdates = null;
   for (const rawEvent of earlyUpdates?.values() || []) {
     ingestRawPageEvent(rawEvent, { capturePageId });
   }
+  state.pageReplayPending = false;
+  if (state.rawEvents.length) scheduleRecalculate();
 }
 
 function inspectCurrentPage() {
+  const pageId = state.capturePageId;
   chrome.devtools.inspectedWindow.eval(
     "({title: document.title, url: location.href})",
     (result, exceptionInfo) => {
-      if (exceptionInfo?.isException || !result) {
+      if (pageId !== state.capturePageId || exceptionInfo?.isException || !result) {
         return;
       }
       state.page = cloneCapturedValue({
@@ -5773,6 +5956,24 @@ function mergeNetworkPackets(first, second) {
       if (bytes != null) librarySourceBytes.set(response, bytes);
     }
   }
+  // A 200 in HAR can contain the only readable bytes while the eventual
+  // completion is the only source of the failure. Keep both on the
+  // projection; never mutate a still-ambiguous source preview.
+  const networkError = a.request.networkError || b.request.networkError;
+  if (networkError) {
+    request.networkError = networkError;
+    if (!response.networkError) {
+      const bytes = librarySourceBytes.get(response);
+      const ids = previewEdgeIds.get(response);
+      response = { ...response, networkError };
+      if (ids) previewEdgeIds.set(response, ids);
+      if (bytes != null) librarySourceBytes.set(response, bytes);
+      if (response.availability === "pending" || (response.availability === "empty" &&
+          request.method !== "HEAD" && ![204, 205, 304].includes(request.status))) {
+        response.availability = "unavailable";
+      }
+    }
+  }
   // Matching the transport does not resolve a conflicting document scope.
   // Isolate this projection from page inputs and script indexes, regardless
   // of arrival order. Keep the completion's own initiator, not a HAR guess.
@@ -5917,10 +6118,12 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
       return;
     }
     const incomplete = events.find(event => event.context?.requestBodyIncomplete)?.context;
+    const conflict = events.find(event => event.context?.destinationNote)?.context;
     const note = bodyCapture.note || incomplete?.requestBodyNote;
     const response = entry.response || {};
     let responseCapture = createResponseCapture(response, {
       method: request.method,
+      networkError: observation.networkError,
       partialHarBody: observation.partialHarBody,
       canLoadContent: Boolean(contentLoader)
     });
@@ -5955,6 +6158,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
           maskSecrets: false
         }),
         status: Number(response.status) || 0,
+        ...(observation.networkError ? { networkError: observation.networkError } : {}),
         duration: Number(entry.time) || 0,
         mimeType: response.content?.mimeType || ""
       },
@@ -5962,6 +6166,7 @@ function addNetworkEntry(entry, { capturePageId = state.capturePageId, snapshot 
       requestBodyFormat: sgtmBodyFormat(request.postData?.text),
       ...(bodyCapture.incomplete || incomplete ? { requestBodyIncomplete: true } : {}),
       ...(note ? { requestBodyNote: note } : {}),
+      ...(conflict ? { destinationConflict: true, destinationNote: conflict.destinationNote } : {}),
       response: responseCapture,
       family: detectedFamily
         ? {
@@ -6360,14 +6565,16 @@ async function loadAdobeEdgeCorrelationIds(requestGroupId) {
   await load;
 }
 
-async function loadAdobeEdgeResponseIdsForTraceLinking() {
+function loadAdobeEdgeResponseIdsForTraceLinking() {
   const pendingRequestIds = state.capturedRequests
     .filter((request) =>
       isAdobeEdgeTransportUrl(request?.request?.url) &&
-      request.response?.availability === "not-loaded"
+      request.response?.availability === "not-loaded" &&
+      !adobeEdgeCorrelationRequestIds.has(request.id) && responseContentLoaders.has(request.id)
     )
     .map((request) => request.id);
-  await Promise.allSettled(
+  if (!pendingRequestIds.length) return null;
+  return Promise.allSettled(
     pendingRequestIds.map((requestId) =>
       loadAdobeEdgeCorrelationIds(requestId)
     )
@@ -6375,6 +6582,7 @@ async function loadAdobeEdgeResponseIdsForTraceLinking() {
 }
 
 async function importAssuranceFiles(fileList) {
+  const generation = captureGeneration;
   const files = [...(fileList || [])];
   if (files.length === 0) {
     return;
@@ -6384,28 +6592,37 @@ async function importAssuranceFiles(fileList) {
   let importedTransactionCount = 0;
   const errors = [];
   let firstImportedTransactionId = "";
+  const pendingResults = [];
   for (const file of files) {
     try {
       if (file.size > MAX_ASSURANCE_FILE_BYTES) {
         throw new Error("25 MiBを超えるファイルは読み込めません。");
       }
-      const document = JSON.parse(await file.text());
+      const contents = await file.text();
+      if (generation !== captureGeneration) return;
+      const document = JSON.parse(contents);
       const result = normalizeAssuranceDocument(document, {
         fileName: file.name,
         importedAt: Date.now()
       });
-      removeTraceSource(result.source.id);
-      state.traceSources.push(result.source);
-      state.traceEvents.push(...result.events);
-      state.traceTransactions.push(...result.transactions);
+      pendingResults.push(result);
       firstImportedTransactionId ||= result.transactions[0]?.id || "";
       importedCount += 1;
       importedTransactionCount += result.transactions.length;
     } catch (error) {
+      if (generation !== captureGeneration) return;
       errors.push(`${file.name}: ${String(error?.message || error)}`);
     }
   }
 
+  // Keep exports and the visible panel on the previous complete snapshot
+  // until all selected files have been read, including any failed files.
+  for (const result of pendingResults) {
+    removeTraceSource(result.source.id);
+    state.traceSources.push(result.source);
+    state.traceEvents.push(...result.events);
+    state.traceTransactions.push(...result.transactions);
+  }
   state.traceSources.sort((left, right) =>
     left.importedAt - right.importedAt ||
     left.fileName.localeCompare(right.fileName)
@@ -6418,7 +6635,17 @@ async function importAssuranceFiles(fileList) {
   }
 
   if (importedCount > 0) {
-    await loadAdobeEdgeResponseIdsForTraceLinking();
+    const pendingIds = loadAdobeEdgeResponseIdsForTraceLinking();
+    if (pendingIds) {
+      // Publish the entire batch with stale links invalidated before
+      // yielding to the UI (including Save) during private Edge reads.
+      recalculateBrowserTraceLinks();
+      renderHeader();
+      renderRequests();
+      renderTraces();
+      await pendingIds;
+      if (generation !== captureGeneration) return;
+    }
     recalculateBrowserTraceLinks();
     renderHeader();
     switchTab("traces");
@@ -6521,6 +6748,7 @@ chrome.devtools.network.onNavigated.addListener((url) => {
   const pending = state.preserveLog ? null : pendingPageInputsAtNavigation();
   state.capturePageId += 1;
   state.capturePageStartedAt = Date.now();
+  state.clearBeforeActivation = false;
   if (!state.preserveLog) {
     clearSession({ notify: false, navigation: true });
     state.pendingNavigationInputs = pending;
@@ -6549,6 +6777,7 @@ for (const button of document.querySelectorAll(".tab-button")) {
 }
 
 elements.detailLinkPosition.addEventListener("change", async () => {
+  state.detailPositionEdited = true;
   state.detailLinkPosition = elements.detailLinkPosition.value === "bottom" ? "bottom" : "top";
   for (const root of [elements.eventDetail, elements.requestDetail, elements.traceDetail]) {
     const nav = root.querySelector(".detail-navigation");
@@ -6733,6 +6962,7 @@ elements.toggleSecretsButton.addEventListener("click", () => {
 });
 
 elements.togglePreserveLogButton.addEventListener("click", async () => {
+  state.preserveLogEdited = true;
   state.preserveLog = !state.preserveLog;
   renderPreserveLogToggle();
   try {
@@ -6814,46 +7044,22 @@ elements.exportHtmlButton.addEventListener("click", () => {
   );
 });
 
-elements.saveRulesButton.addEventListener("click", async () => {
-  try {
-    const parsed = JSON.parse(elements.rulesEditor.value);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("ルートはJSONオブジェクトにしてください。");
-    }
-    if (!parsed.events || typeof parsed.events !== "object") {
-      throw new Error("eventsオブジェクトが必要です。");
-    }
-    state.rules = parsed;
-    await chrome.storage.local.set({ mfrRules: state.rules });
-    elements.rulesEditor.value = JSON.stringify(state.rules, null, 2);
-    elements.rulesStatus.textContent = "保存しました。現在のセッションを再検査しました。";
-    elements.rulesStatus.className = "rules-status success";
-    recalculate();
-    showToast("Team rulesを保存しました。");
-  } catch (error) {
-    elements.rulesStatus.textContent = `保存できません: ${error.message}`;
-    elements.rulesStatus.className = "rules-status error";
-  }
-});
-
-elements.resetRulesButton.addEventListener("click", async () => {
-  state.rules = structuredClone(DEFAULT_RULES);
-  elements.rulesEditor.value = JSON.stringify(state.rules, null, 2);
-  await chrome.storage.local.set({ mfrRules: state.rules });
-  elements.rulesStatus.textContent = "初期ルールへ戻しました。";
-  elements.rulesStatus.className = "rules-status success";
-  recalculate();
-});
+elements.saveRulesButton.addEventListener("click", () => saveRules(false));
+elements.resetRulesButton.addEventListener("click", () => saveRules(true));
 
 window.addEventListener("unload", () => {
   window.clearTimeout(pageCaptureWatchdog);
   panelConnection.dispose();
 });
 
+// A manual clear or non-preserved navigation also cancels startup reads
+// that haven't started yet. Live listeners above continue to capture.
+const startupGeneration = captureGeneration;
 await loadRecordingPreferences();
 await loadRules();
-await setRecording(true);
+// A pause clicked during either storage read must survive initialization.
+await setRecording(state.recording);
 inspectCurrentPage();
-await loadBufferedEvents();
-await loadHistoricalNetworkRequests();
+if (startupGeneration === captureGeneration) await loadBufferedEvents();
+if (startupGeneration === captureGeneration) await loadHistoricalNetworkRequests();
 recalculate();
